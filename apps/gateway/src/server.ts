@@ -204,6 +204,45 @@ function chainErrorResponse(e: unknown): {
 export function registerRoutes(app: FastifyInstance, svc: Services): void {
   const { registry, chain, store, config } = svc;
 
+  /**
+   * The treasury allowance, as /health reports it. Read in the background at most
+   * every 5 minutes: the Railway health check must never wait on, or fail with, the RPC.
+   */
+  let settlement: Record<string, unknown> = { status: "checking" };
+  let settlementReadAt = 0;
+  const refreshSettlement = (): void => {
+    const sac = registry.assetList.find((a) => a.policyAsset)?.sac;
+    if (!sac || Date.now() - settlementReadAt < 300_000) return;
+    settlementReadAt = Date.now();
+    chain
+      .settlementHealth(sac)
+      .then(({ treasury, allowance }) => {
+        if (!treasury || !allowance) {
+          settlement = { status: "no_treasury" };
+          return;
+        }
+        const days = allowance.daysLeft ?? -1;
+        settlement = {
+          status:
+            allowance.amount === 0n || days < 0
+              ? "expired"
+              : days < 14
+                ? "renew_soon"
+                : allowance.amount < 100_000_000n
+                  ? "low"
+                  : "ok",
+          treasury,
+          allowance: formatAmount(allowance.amount),
+          live_until_ledger: allowance.expirationLedger ?? null,
+          days_left: allowance.daysLeft ?? null,
+          renew_with: "scripts/p2-keepalive.ts --renew-allowance",
+        };
+      })
+      .catch(() => {
+        settlement = { status: "unknown" };
+      });
+  };
+
   app.get("/health", async () => ({
     ok: true,
     contract_id: config.contractId,
@@ -229,6 +268,7 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
     settlement_worker: svc.worker
       ? { running: true, queued: svc.worker.queue.length, parked: svc.worker.parkedDecisions.size }
       : { running: false },
+    settlement_allowance: (refreshSettlement(), settlement),
   }));
 
   // ---------------------------------------------------------------- intents

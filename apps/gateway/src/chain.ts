@@ -18,6 +18,7 @@ import { toHex } from "@aegis/canonical";
 import type { AgentSigner } from "./agentSigner.js";
 import { asContractFailure, type ContractFailure } from "./contractErrors.js";
 import { KeyedMutex } from "./mutex.js";
+import { readAllowance, type AllowanceState } from "./expiry.js";
 
 /**
  * Everything that touches Soroban RPC.
@@ -506,6 +507,18 @@ export class AegisChain {
       }
     }
     return invoke!;
+  }
+
+  /**
+   * The treasury the contract pays from and its allowance to this contract. When
+   * the allowance lapses or runs out, every settle() fails: see ./expiry.ts.
+   */
+  async settlementHealth(sac: string): Promise<{ treasury: string | undefined; allowance: AllowanceState | undefined }> {
+    const tx = await this.readClient().get_treasury();
+    const treasury = tx.result ?? undefined;
+    if (!treasury) return { treasury: undefined, allowance: undefined };
+    const server = new rpc.Server(this.opts.rpcUrl, { allowHttp: this.opts.rpcUrl.startsWith("http://") });
+    return { treasury, allowance: await readAllowance(server, sac, treasury, this.opts.contractId) };
   }
 
   /** The destination the contract has bound to `serviceId`, if any. */
