@@ -4,7 +4,7 @@
     python3 scripts/p2-d3-metrics.py https://<gateway>   # writes evidence/p2-d3/metrics.md
 
 Counts only agents that enrolled through POST /v1/agents/enroll (source
-"enrolled"); the team's own agents in registry.json are not pilot users.
+"enrolled"), except "smoke-*" ids, which are the team's deploy checks; the team's own agents in registry.json are not pilot users.
 An integration is an enrolled agent with at least one decision written on
 chain. Time to first decision runs from enrollment to that first decision.
 API-provider integrations are not visible here and are listed by hand in
@@ -22,7 +22,8 @@ with urllib.request.urlopen(f"{gateway}/v1/agents", timeout=30) as r:
     table = json.load(r)
 
 ts = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
-pilot = [a for a in table["agents"] if a.get("source") == "enrolled"]
+# "smoke-*" ids are the team's own deploy checks, never pilot users.
+pilot = [a for a in table["agents"] if a.get("source") == "enrolled" and not a["agent_id"].startswith("smoke-")]
 active = [a for a in pilot if a.get("decisions", 0) > 0]
 minutes = sorted(
     (ts(a["first_decision_at"]) - ts(a["enrolled_at"])).total_seconds() / 60

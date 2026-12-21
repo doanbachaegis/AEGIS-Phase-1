@@ -156,6 +156,11 @@ a code change.
 Contract [`CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO`](https://stellar.expert/explorer/testnet/contract/CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO)
 on testnet. The Phase 1 contract and its evidence above stay readable and unchanged.
 
+Deployed (testnet), separately from the Phase 1 service:
+
+- Gateway, worker and console: https://aegis-phase2-production.up.railway.app (`/health`, `/v1/agents`)
+- Sample paid API: https://aegis-paid-api-production.up.railway.app (`/health`, `/v1/quote/:item`)
+
 | | Deliverable | Status |
 |---|---|---|
 | D1 | Agent-signed intents, destination bound on chain, settlement worker | done: 20/20 agent-signed, 10/10 wrong destinations refused on chain, 10/10 settled within 60 s (max 30 s), 10/10 replays refused. [`evidence/p2-d1/results.md`](evidence/p2-d1/results.md) |
