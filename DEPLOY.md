@@ -517,12 +517,14 @@ key that has been exposed, and never reuse one of these on mainnet.
 
 ## 12. Phase 2 (SOW 2): gateway with worker, and the sample paid API
 
-One image, two Railway services from the same repo and branch (`phase-2`). The
+Two new Railway services, both from this repo's `phase-2` branch and one image. The
 start command runs `apps/${AEGIS_APP:-gateway}/dist/server.js`.
 
-### Gateway service (existing service, switched to `phase-2`)
+### Gateway service (a NEW service; leave the Phase 1 one as it is)
 
-Change from Phase 1:
+The Phase 1 service stays on `main` and its contract: the Phase 1 evidence links
+point at it (section 8). The Phase 2 gateway is a second service with the Phase 1
+variables plus these changes:
 
 | Variable | Value |
 |---|---|
