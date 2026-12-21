@@ -1,8 +1,7 @@
 import { pathToFileURL } from "node:url";
-import { Asset } from "@aegis/bindings";
 import { parseAmount } from "@aegis/canonical";
 import { buildApp, type Product } from "./app.js";
-import { RpcDecisionReader } from "./chain.js";
+import { AegisPaywall, RpcDecisionReader } from "@aegis/provider";
 
 async function main(): Promise<void> {
   if (process.env.NODE_ENV !== "production") {
@@ -21,32 +20,28 @@ async function main(): Promise<void> {
   const rpcUrl = process.env.STELLAR_RPC_URL ?? "https://soroban-testnet.stellar.org";
   const contractId = need("CONTRACT_ID");
   const assetId = process.env.PAID_API_ASSET ?? "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
-  const [code, issuer] = assetId.split(":") as [string, string];
   const payTo = need("PAID_API_PAY_TO");
   // Three products, so a run can exercise every refusal: a cheap quote, a report priced
   // above a pilot agent's per-intent cap, and a premium feed sold under a service most
   // agents are not whitelisted for.
   const products: Product[] = [
-    { name: "quote", description: "Synthetic quote", serviceId: "aegis-data-api", priceStroops: parseAmount(process.env.PAID_API_QUOTE_PRICE ?? "0.05"), payTo },
-    { name: "report", description: "Synthetic research report", serviceId: "aegis-data-api", priceStroops: parseAmount(process.env.PAID_API_REPORT_PRICE ?? "60"), payTo },
-    { name: "premium", description: "Synthetic premium feed", serviceId: "aegis-premium-api", priceStroops: parseAmount(process.env.PAID_API_PREMIUM_PRICE ?? "0.10"), payTo },
+    { name: "quote", description: "Synthetic quote", serviceId: "aegis-data-api", priceStroops: parseAmount(process.env.PAID_API_QUOTE_PRICE ?? "0.05") },
+    { name: "report", description: "Synthetic research report", serviceId: "aegis-data-api", priceStroops: parseAmount(process.env.PAID_API_REPORT_PRICE ?? "60") },
+    { name: "premium", description: "Synthetic premium feed", serviceId: "aegis-premium-api", priceStroops: parseAmount(process.env.PAID_API_PREMIUM_PRICE ?? "0.10") },
   ];
 
   const chain = new RpcDecisionReader({ rpcUrl, networkPassphrase: passphrase, contractId, readAs: payTo });
   // Refuse to start if the contract would pay somewhere else: a 402 that names an
   // account the contract will not pay is a challenge nobody can ever satisfy.
-  for (const p of products) {
-    const bound = await chain.boundDestination(p.serviceId);
-    if (bound !== p.payTo) {
-      throw new Error(`contract binds ${p.serviceId} to ${String(bound)}, but this API would ask for ${p.payTo}`);
-    }
-  }
+  await new AegisPaywall({ contractId, payTo, asset: assetId, networkPassphrase: passphrase, reader: chain })
+    .checkBindings([...new Set(products.map((p) => p.serviceId))]);
 
   const app = buildApp(
     {
       contractId,
+      payTo,
       assetId,
-      assetSac: new Asset(code, issuer).contractId(passphrase),
+      networkPassphrase: passphrase,
       products,
       challengeTtlSeconds: Number(process.env.PAID_API_CHALLENGE_TTL ?? 300),
     },

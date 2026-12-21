@@ -97,12 +97,12 @@ importers:
 
   apps/paid-api:
     dependencies:
-      '@aegis/bindings':
-        specifier: workspace:*
-        version: link:../../packages/bindings
       '@aegis/canonical':
         specifier: workspace:*
         version: link:../../packages/canonical
+      '@aegis/provider':
+        specifier: workspace:*
+        version: link:../../packages/provider
       fastify:
         specifier: ^5.12.1
         version: 5.12.1
@@ -134,6 +134,19 @@ importers:
         version: 6.0.3
 
   packages/canonical:
+    devDependencies:
+      '@types/node':
+        specifier: ^26.4.1
+        version: 26.4.1
+
+  packages/provider:
+    dependencies:
+      '@aegis/bindings':
+        specifier: workspace:*
+        version: link:../bindings
+      '@aegis/canonical':
+        specifier: workspace:*
+        version: link:../canonical
     devDependencies:
       '@types/node':
         specifier: ^26.4.1

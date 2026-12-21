@@ -47,6 +47,7 @@ COPY apps/worker/package.json       apps/worker/
 COPY apps/gateway/package.json      apps/gateway/
 COPY apps/paid-api/package.json     apps/paid-api/
 COPY packages/sdk/package.json      packages/sdk/
+COPY packages/provider/package.json packages/provider/
 COPY packages/bindings/package.json packages/bindings/
 COPY packages/canonical/package.json packages/canonical/
 COPY packages/receipt/package.json  packages/receipt/

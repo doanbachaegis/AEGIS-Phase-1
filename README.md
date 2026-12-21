@@ -184,6 +184,12 @@ What changed from Phase 1:
   `AEGIS-ENROLL-v1:{contract}:{agent_id}:{address}`) registers a fixed pilot policy for the
   agent's own key. `GET /v1/agents` publishes the agent_id to address table and pilot usage;
   `scripts/p2-d3-metrics.py` turns it into the D3 numbers.
+- **API providers.** `@aegis/provider` (`AegisPaywall`, with middleware for Express and
+  node:http) is the gate the sample paid API runs on; [`docs/PROVIDER_QUICKSTART.md`](docs/PROVIDER_QUICKSTART.md).
+  `scripts/p2-onboard-provider.ts` binds a provider's service on chain and whitelists it for
+  pilot agents.
+- **Expiry.** `scripts/p2-keepalive.ts` reports and extends storage lifetimes and renews the
+  treasury allowance; `/health` shows the allowance. Run it monthly during the pilot.
 
 Check any Phase 2 payment from its transaction hash alone:
 `pnpm --filter @aegis/verifier exec aegis-verify-settlement --tx <hash>`.

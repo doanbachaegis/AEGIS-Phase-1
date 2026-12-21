@@ -14,8 +14,8 @@
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "@aegis/bindings": "workspace:*",
     "@aegis/canonical": "workspace:*",
+    "@aegis/provider": "workspace:*",
     "fastify": "^5.12.1"
   },
   "devDependencies": {
