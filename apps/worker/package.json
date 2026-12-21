@@ -1,0 +1,25 @@
+{
+  "name": "@aegis/worker",
+  "version": "0.2.0",
+  "type": "module",
+  "private": true,
+  "exports": "./dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "aegis-worker": "./dist/cli.js"
+  },
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@aegis/bindings": "workspace:*",
+    "@aegis/canonical": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1"
+  }
+}

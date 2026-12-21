@@ -9,7 +9,11 @@ import {
   AegisChain,
   ChainUnavailableError,
   ContractCallError,
+  SubmissionRejectedError,
+  type AuthorizeInput,
   type ChainDecision,
+  type SubmissionHooks,
+  type SubmissionResult,
 } from "./chain.js";
 import { loadConfig, loadEnvFile, type GatewayConfig } from "./config.js";
 import { corsOptions } from "./cors.js";
@@ -19,12 +23,14 @@ import { jsonSafe } from "./json.js";
 import { Registry } from "./registry.js";
 import { defaultConsoleRoot, registerConsole } from "./staticConsole.js";
 import { registerWriteAuth } from "./writeAuth.js";
+import { RpcWorkerChain, SettlementWorker, loadWorkerConfig, runWorker } from "@aegis/worker";
 import {
   ApprovalsQuery,
   DecisionIdParam,
   IntentHashParam,
   IntentRequest,
   ResolveRequest,
+  SubmitRequest,
 } from "./schema.js";
 
 /**
@@ -77,11 +83,25 @@ interface Timings {
   finality_ms: number | undefined;
 }
 
+/** An intent that passed validation and canonicalization, ready for `authorize`. */
+interface Intake {
+  body: IntentRequest;
+  intentHex: string;
+  canonicalHex: string;
+  amount: bigint;
+  agentAddress: string;
+  assetSac: string;
+}
+
+const isIntake = (x: Intake | FastifyReply): x is Intake => "intentHex" in x;
+
 export interface Services {
   config: GatewayConfig;
   registry: Registry;
   chain: AegisChain;
   store: IntentStore;
+  /** Present when WORKER_SECRET is set and the settlement worker runs in this process. */
+  worker?: SettlementWorker | undefined;
 }
 
 const nowMs = () => performance.now();
@@ -111,6 +131,7 @@ function decisionBody(d: ChainDecision, extra: Record<string, unknown> = {}): Re
     amount_stroops: d.amount.toString(),
     ledger_seq: d.ledgerSeq,
     resolved: d.resolved,
+    destination: d.destination ?? null,
     settled: d.settled,
     ...extra,
   };
@@ -187,15 +208,27 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
      * reports the key itself, only which of the two states the process is in.
      */
     writes: config.writeKey === undefined ? "disabled" : "protected",
+    /** Phase 2: agents sign their own authorization; this gateway holds no agent key. */
+    agent_keys_held: chain.holdsAgentKeys,
+    settlement_worker: svc.worker
+      ? { running: true, queued: svc.worker.queue.length, parked: svc.worker.parkedDecisions.size }
+      : { running: false },
   }));
 
   // ---------------------------------------------------------------- intents
 
-  app.post("/v1/intents", async (req, reply) => {
-    const t0 = nowMs();
+  /**
+   * Validate, resolve and canonicalize an intent, and write transcript record 1 of 3.
+   * Shared by every intent path, so they all hash exactly the same bytes. Answers with
+   * the error reply itself when the intent cannot go further.
+   */
+  const intake = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    raw: unknown,
+  ): Promise<Intake | FastifyReply> => {
     const requestId = req.id;
-
-    const parsed = IntentRequest.safeParse(req.body);
+    const parsed = IntentRequest.safeParse(raw);
     if (!parsed.success) {
       return reply.code(400).send({ error: "invalid_intent", detail: parsed.error.issues });
     }
@@ -303,38 +336,41 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
       "intent received",
     );
 
-    // ---- authorize on chain ----
+    return { body, intentHex, canonicalHex, amount, agentAddress: agent.address, assetSac: asset.sac };
+  };
+
+  /** Run one `authorize` submission and answer with the decision (records 2 and 3 of 3). */
+  const finishAuthorize = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    it: Intake,
+    t0: number,
+    run: (hooks: SubmissionHooks) => Promise<SubmissionResult>,
+  ): Promise<FastifyReply> => {
+    const requestId = req.id;
+    const { body, intentHex } = it;
     const timings: Timings = { verdict_ms: undefined, finality_ms: undefined };
     let txHash: string | undefined;
 
     try {
-      const result = await chain.authorize(
-        {
-          intentHash: Uint8Array.from(Buffer.from(intentHex, "hex")),
-          agentAddress: agent.address,
-          serviceId: body.service_id,
-          assetSac: asset.sac,
-          amount,
+      const result = await run({
+        onVerdict: () => {
+          timings.verdict_ms = elapsed(t0);
         },
-        {
-          onVerdict: () => {
-            timings.verdict_ms = elapsed(t0);
-          },
-          onSubmitted: (hash) => {
-            txHash = hash;
-            // Operational, not one of the three transcript records. Written
-            // BEFORE the confirmation wait so a crash inside the ledger-close
-            // window still leaves a handle on what was submitted.
-            req.log.info(
-              { event: "chain.submitted", request_id: requestId, intent_hash: intentHex, tx_hash: hash },
-              "submission accepted by the network, awaiting ledger close",
-            );
-          },
-          onFinality: () => {
-            timings.finality_ms = elapsed(t0);
-          },
+        onSubmitted: (hash) => {
+          txHash = hash;
+          // Operational, not one of the three transcript records. Written
+          // BEFORE the confirmation wait so a crash inside the ledger-close
+          // window still leaves a handle on what was submitted.
+          req.log.info(
+            { event: "chain.submitted", request_id: requestId, intent_hash: intentHex, tx_hash: hash },
+            "submission accepted by the network, awaiting ledger close",
+          );
         },
-      );
+        onFinality: () => {
+          timings.finality_ms = elapsed(t0);
+        },
+      });
 
       const d = result.decision;
       let escalation: Record<string, unknown> | undefined;
@@ -394,13 +430,9 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
         agent_id: body.agent_id,
         tx_hash: txHash ?? null,
         submitted: result.submitted,
-        /**
-         * From services.json. PUBLISHED, NOT ENFORCED — the on-chain `Decision`
-         * carries no destination, so this is where the registry says the money
-         * should go, not where the contract requires it to go.
-         */
-        destination: service?.destination ?? null,
-        destination_enforced: false,
+        destination: d.destination ?? null,
+        /** Phase 2: bound by the contract, and settle() refuses any other account. */
+        destination_enforced: true,
         timings_ms: timings,
       });
 
@@ -461,6 +493,103 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
       });
 
       return reply.code(mapped.status).send({ ...mapped.body, intent_hash: intentHex });
+    }
+  };
+
+  const inputOf = (it: Intake): AuthorizeInput => ({
+    intentHash: Uint8Array.from(Buffer.from(it.intentHex, "hex")),
+    agentAddress: it.agentAddress,
+    serviceId: it.body.service_id,
+    assetSac: it.assetSac,
+    amount: it.amount,
+  });
+
+  /**
+   * Phase 1 single-call path. Works only for an agent whose key this process holds
+   * (AGENT_SECRETS), which a Phase 2 deployment does not configure: such a gateway
+   * answers 409 and points at the prepare/submit round trip instead.
+   */
+  app.post("/v1/intents", async (req, reply) => {
+    const t0 = nowMs();
+    const it = await intake(req, reply, req.body);
+    if (!isIntake(it)) return it;
+    if (!chain.canSignFor(it.agentAddress)) {
+      return reply.code(409).send({
+        error: "agent_signature_required",
+        detail:
+          "this gateway holds no agent keys: sign the authorization yourself with POST /v1/intents/prepare, then POST /v1/intents/submit",
+        intent_hash: it.intentHex,
+        prepare_url: "/v1/intents/prepare",
+      });
+    }
+    return finishAuthorize(req, reply, it, t0, (hooks) => chain.authorize(inputOf(it), hooks));
+  });
+
+  /**
+   * Phase 2, round trip 1 of 2. Same request body as POST /v1/intents. Answers with the
+   * auth entries the agent must sign, and a preview of the verdict the contract will
+   * record. Nothing is written on chain by this call.
+   */
+  app.post("/v1/intents/prepare", async (req, reply) => {
+    const it = await intake(req, reply, req.body);
+    if (!isIntake(it)) return it;
+    try {
+      const prepared = await chain.prepareAuthorize(inputOf(it));
+      if (prepared.kind === "decided") {
+        // A replay: the contract already holds a decision for this intent_hash and
+        // answers it from storage. Nothing to sign, nothing to submit.
+        return reply.code(200).send({
+          status: "already_decided",
+          intent_hash: it.intentHex,
+          decision: decisionBody(prepared.decision),
+        });
+      }
+      return reply.code(200).send({
+        status: "needs_signature",
+        intent_hash: it.intentHex,
+        agent: it.agentAddress,
+        contract_id: config.contractId,
+        network_passphrase: config.networkPassphrase,
+        /** Sign every entry whose `address` is yours; send back the whole vector, in order. */
+        auth_entries: prepared.authEntries,
+        latest_ledger: prepared.latestLedger,
+        valid_until_ledger: prepared.validUntilLedger,
+        preview: {
+          verdict: verdictName(prepared.preview.verdict),
+          reason_code: reasonName(prepared.preview.reasonCode),
+          destination: prepared.preview.destination ?? null,
+          note: "simulated against the current ledger; the contract decides again when the signed call is submitted",
+        },
+        submit_url: "/v1/intents/submit",
+      });
+    } catch (e) {
+      return sendChainError(reply, req, e);
+    }
+  });
+
+  /**
+   * Phase 2, round trip 2 of 2. Body: `{ intent: <the same fields as prepare>,
+   * auth_entries: [base64, ...] }`. The gateway re-hashes the intent, checks that the
+   * signed call is `authorize` for exactly that hash with this gateway as caller, adds
+   * its own envelope signature and submits.
+   */
+  app.post("/v1/intents/submit", async (req, reply) => {
+    const t0 = nowMs();
+    const parsed = SubmitRequest.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_submission", detail: parsed.error.issues });
+    }
+    const it = await intake(req, reply, parsed.data.intent);
+    if (!isIntake(it)) return it;
+    try {
+      return await finishAuthorize(req, reply, it, t0, (hooks) =>
+        chain.submitSignedAuthorize(parsed.data.auth_entries, it.intentHex, hooks),
+      );
+    } catch (e) {
+      if (e instanceof SubmissionRejectedError) {
+        return reply.code(400).send({ error: e.code, detail: e.message, intent_hash: it.intentHex });
+      }
+      throw e;
     }
   });
 
@@ -822,18 +951,13 @@ export async function buildServer(config: GatewayConfig): Promise<FastifyInstanc
   const registry = Registry.load(config.registryPath, config.servicesPath, config.contractId);
   const agentSigner = new InProcessAgentSigner(config.agentSecrets, config.networkPassphrase);
 
-  if (agentSigner.addresses.length === 0) {
+  if (agentSigner.addresses.length > 0) {
+    // Allowed for local runs and for replaying the Phase 1 evidence, but it puts the
+    // agent keys back in the gateway's trust domain (DECISIONS.md #10). Say so loudly.
     app.log.warn(
-      "AGENT_SECRETS is empty — authorize() needs the agent's own signature (DECISIONS.md #10) and every submission will fail",
+      { agents: agentSigner.addresses.length },
+      "AGENT_SECRETS is set: this gateway can sign for agents itself. A Phase 2 deployment leaves it empty",
     );
-  }
-  for (const a of registry.agentList) {
-    if (a.active && !agentSigner.canSign(a.address)) {
-      app.log.warn(
-        { agent_id: a.agentId, address: a.address },
-        "registry agent has no key in AGENT_SECRETS — its intents cannot be authorized",
-      );
-    }
   }
 
   const chain = new AegisChain({
@@ -867,8 +991,34 @@ export async function buildServer(config: GatewayConfig): Promise<FastifyInstanc
     "gateway ready",
   );
 
-  registerRoutes(app, { config, registry, chain, store });
+  // Phase 2, D1: the settlement worker, in-process when WORKER_SECRET is set. Its key
+  // only pays fees; settle() pays from the treasury allowance to the bound destination.
+  const workerConfig = loadWorkerConfig();
+  let worker: SettlementWorker | undefined;
+  const workerStop = new AbortController();
+  if (workerConfig) {
+    if (workerConfig.contractId !== config.contractId) {
+      throw new Error("CONTRACT_ID disagrees between gateway and worker configuration");
+    }
+    const wlog = {
+      info: (o: Record<string, unknown>, m: string) => app.log.info(o, m),
+      warn: (o: Record<string, unknown>, m: string) => app.log.warn(o, m),
+      error: (o: Record<string, unknown>, m: string) => app.log.error(o, m),
+    };
+    worker = new SettlementWorker({
+      chain: new RpcWorkerChain(workerConfig),
+      log: wlog,
+      lookbackLedgers: workerConfig.lookbackLedgers,
+    });
+    app.addHook("onReady", async () => {
+      void runWorker(worker!, wlog, { intervalMs: workerConfig.intervalMs, signal: workerStop.signal });
+    });
+    app.log.info({ fee_payer: workerConfig.worker.publicKey() }, "settlement worker enabled");
+  }
+
+  registerRoutes(app, { config, registry, chain, store, worker });
   app.addHook("onClose", async () => {
+    workerStop.abort();
     await store.close();
   });
   return app;

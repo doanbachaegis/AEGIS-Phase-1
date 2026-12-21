@@ -31,6 +31,7 @@ export const REASON_NAME = {
   [ReasonCode.WindowCapExceeded]: "WindowCapExceeded",
   [ReasonCode.PendingApproval]: "PendingApproval",
   [ReasonCode.OwnerRejected]: "OwnerRejected",
+  [ReasonCode.DestinationNotBound]: "DestinationNotBound",
 } satisfies Record<ReasonCode, string>;
 
 export const REASON_LABEL = {
@@ -42,6 +43,7 @@ export const REASON_LABEL = {
   [ReasonCode.WindowCapExceeded]: "Above the cumulative window cap",
   [ReasonCode.PendingApproval]: "Escalated to a human approver",
   [ReasonCode.OwnerRejected]: "Rejected by the owner",
+  [ReasonCode.DestinationNotBound]: "Service has no bound destination",
 } satisfies Record<ReasonCode, string>;
 
 /** The SOW §5.2 scenario each code was written to cover. Empty where the SOW names none. */
@@ -54,6 +56,7 @@ export const REASON_SCENARIO = {
   [ReasonCode.WindowCapExceeded]: "adversarial: window boundary (DECISIONS.md #3)",
   [ReasonCode.PendingApproval]: "SOW §5.2 scenario 5",
   [ReasonCode.OwnerRejected]: "SOW §5.2 scenario 5, owner declines",
+  [ReasonCode.DestinationNotBound]: "Phase 2 D1: destination binding",
 } satisfies Record<ReasonCode, string>;
 
 export const AGENT_STATUS_LABEL = {

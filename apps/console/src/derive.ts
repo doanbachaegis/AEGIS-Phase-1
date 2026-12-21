@@ -146,6 +146,14 @@ const RULES = {
       chain("original_reason_code", REASON_NAME[decision.originalReasonCode]),
     ],
   }),
+
+  [ReasonCode.DestinationNotBound]: ({ decision }) => ({
+    predicate: "service_id has no destination bound with set_service",
+    summary:
+      "The service is whitelisted for this agent, but the owner has not told the contract " +
+      "which account it pays, so an approval would have nowhere it is allowed to send money.",
+    operands: [chain("service_id", decision.serviceId)],
+  }),
 } satisfies Record<ReasonCode, RuleFn>;
 
 export function explainRule(

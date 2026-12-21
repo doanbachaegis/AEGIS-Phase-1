@@ -61,25 +61,6 @@ importers:
         specifier: ^8.2.2
         version: 8.2.2(@types/node@26.4.1)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.13)
 
-  apps/executor:
-    dependencies:
-      '@aegis/bindings':
-        specifier: workspace:*
-        version: link:../../packages/bindings
-      '@aegis/canonical':
-        specifier: workspace:*
-        version: link:../../packages/canonical
-      '@aegis/receipt':
-        specifier: workspace:*
-        version: link:../../packages/receipt
-      '@stellar/stellar-sdk':
-        specifier: ^16.3.0
-        version: 16.3.0
-    devDependencies:
-      '@types/node':
-        specifier: ^26.4.1
-        version: 26.4.1
-
   apps/gateway:
     dependencies:
       '@aegis/bindings':
@@ -88,6 +69,9 @@ importers:
       '@aegis/canonical':
         specifier: workspace:*
         version: link:../../packages/canonical
+      '@aegis/worker':
+        specifier: workspace:*
+        version: link:../worker
       '@fastify/cors':
         specifier: ^11.3.0
         version: 11.3.0
@@ -110,6 +94,19 @@ importers:
       drizzle-kit:
         specifier: ^0.31.10
         version: 0.31.10
+
+  apps/worker:
+    dependencies:
+      '@aegis/bindings':
+        specifier: workspace:*
+        version: link:../../packages/bindings
+      '@aegis/canonical':
+        specifier: workspace:*
+        version: link:../../packages/canonical
+    devDependencies:
+      '@types/node':
+        specifier: ^26.4.1
+        version: 26.4.1
 
   packages/bindings:
     dependencies:

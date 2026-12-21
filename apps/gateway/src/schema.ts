@@ -53,6 +53,18 @@ export const IntentRequest = z.object({
 export type IntentRequest = z.infer<typeof IntentRequest>;
 
 /**
+ * POST /v1/intents/submit (Phase 2). The intent travels again so the gateway can
+ * re-hash it without remembering anything from /prepare; the auth entries are the
+ * full vector /prepare returned, with the agent's entry signed.
+ */
+export const SubmitRequest = z.object({
+  intent: z.unknown(),
+  auth_entries: z.array(z.string().min(1).max(16_384)).min(1).max(8),
+});
+
+export type SubmitRequest = z.infer<typeof SubmitRequest>;
+
+/**
  * POST /v1/decisions/:id/resolve — the human approver path (SOW §4.1 D2, §6.3).
  *
  * `approve` is required and has no default. A missing field must not be read as
