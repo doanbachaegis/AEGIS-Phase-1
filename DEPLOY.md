@@ -514,3 +514,36 @@ this topology:
 (DECISIONS.md #10) and trusts `EXECUTOR_SECRET` (DECISIONS.md #6). These are
 recorded limitations of a **testnet** deliverable, not oversights. Rotate any
 key that has been exposed, and never reuse one of these on mainnet.
+
+## 12. Phase 2 (SOW 2): gateway with worker, and the sample paid API
+
+One image, two Railway services from the same repo and branch (`phase-2`). The
+start command runs `apps/${AEGIS_APP:-gateway}/dist/server.js`.
+
+### Gateway service (existing service, switched to `phase-2`)
+
+Change from Phase 1:
+
+| Variable | Value |
+|---|---|
+| `CONTRACT_ID` | `CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO` |
+| `VITE_CONTRACT_ID` | the same; build-time, so it needs a rebuild (section 3.4) |
+| `WORKER_SECRET` | the settlement worker's fee key; starts the in-process worker |
+| `AGENT_SECRETS` | remove. Phase 2 holds no agent key (`agent_keys_held: false`) |
+| `ENROLLED_AGENTS_PATH` | `/data/enrolled-agents.json`, on a volume mounted at `/data` |
+| `RAILWAY_RUN_UID` | `0`, because Railway volumes are root-owned and the image runs as `node` |
+
+Without the volume, pilot enrollments are lost on redeploy. A pilot agent can
+re-enroll with the same id and key and gets its binding back (the on-chain
+policy is re-adopted), but its enrollment time and decision count restart.
+
+### Paid API service (new)
+
+| Variable | Value |
+|---|---|
+| `AEGIS_APP` | `paid-api` |
+| `CONTRACT_ID` | as above |
+| `PAID_API_PAY_TO` | `GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF` |
+
+It holds no secret. At boot it checks that the contract binds its services to
+`PAID_API_PAY_TO` and refuses to start otherwise. Health check: `/health`.

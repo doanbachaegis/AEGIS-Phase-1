@@ -45,6 +45,8 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/console/package.json      apps/console/
 COPY apps/worker/package.json       apps/worker/
 COPY apps/gateway/package.json      apps/gateway/
+COPY apps/paid-api/package.json     apps/paid-api/
+COPY packages/sdk/package.json      packages/sdk/
 COPY packages/bindings/package.json packages/bindings/
 COPY packages/canonical/package.json packages/canonical/
 COPY packages/receipt/package.json  packages/receipt/
@@ -106,7 +108,7 @@ ENV VITE_STELLAR_RPC_URL=$VITE_STELLAR_RPC_URL \
 # Not `pnpm deploy`: pnpm 10 changed it to require `inject-workspace-packages`
 # or `--legacy`, and the workspace is small enough that copying it whole is the
 # cheaper correctness bet. Image size does not matter for this project.
-RUN pnpm --filter "@aegis/gateway..." --filter "@aegis/console..." build
+RUN pnpm --filter "@aegis/gateway..." --filter "@aegis/console..." --filter "@aegis/paid-api..." build
 
 # -------------------------------------------------------------- runtime stage
 
@@ -153,4 +155,6 @@ USER node
 # outside the container.
 EXPOSE 8080
 
-CMD ["node", "apps/gateway/dist/server.js"]
+# AEGIS_APP picks the server: gateway (default) or paid-api, the SOW 2 D2 sample
+# paid API, run as a second Railway service from this same image.
+CMD ["sh", "-c", "exec node apps/${AEGIS_APP:-gateway}/dist/server.js"]
