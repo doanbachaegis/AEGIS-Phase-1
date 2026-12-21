@@ -9,8 +9,16 @@
  * service's bound account; the agent never sends money itself.
  */
 import { Keypair, Networks, authorizeEntry, xdr } from "@stellar/stellar-sdk";
-import { canonicalIntent, intentHash, parseAmount, toHex } from "@aegis/canonical";
+import { canonicalIntent, formatAmount, intentHash, parseAmount, toHex } from "@aegis/canonical";
 import { checkEntry } from "./verify.js";
+import {
+  PaymentRefusedError,
+  decodeB64Json,
+  encodeB64Json,
+  type AegisPaymentRequirements,
+  type PaymentRequiredBody,
+  type SettlementResponseBody,
+} from "./x402.js";
 
 export interface AegisAgentOptions {
   /** e.g. https://aegis-production-2216.up.railway.app */
@@ -55,6 +63,26 @@ export interface AuthorizationResult {
   replay: boolean;
   /** The gateway's full response body, for logging. */
   raw: Record<string, unknown>;
+}
+
+export interface PaidFetchOptions {
+  /** Refuse to even ask the policy above this price, e.g. "0.10". */
+  maxPrice?: string;
+  /** How long to wait for the settlement worker. Default 90 s. */
+  settlementTimeoutMs?: number;
+  /** Free text hashed into the intent. Defaults to "x402 <url>". */
+  purpose?: string;
+}
+
+export interface PaidFetchResult {
+  response: Response;
+  /** Present when this call paid. */
+  payment?: {
+    decisionId: string;
+    amount: string;
+    payTo: string;
+    settlement: SettlementResponseBody | undefined;
+  };
 }
 
 export class AegisError extends Error {
@@ -137,6 +165,67 @@ export class AegisAgent {
 
     const submitted = await this.post("/v1/intents/submit", { intent: body, auth_entries: signed });
     return this.result(submitted, (submitted.tx_hash as string | null) ?? null, false);
+  }
+
+  /**
+   * `fetch` for x402-priced APIs that accept the `aegis` scheme. A 402 is answered by
+   * asking the policy; only an Approved, settled decision is presented as payment.
+   * A Rejected or escalated decision throws `PaymentRefusedError`: no money moves and
+   * the request is not retried.
+   */
+  async fetchPaid(url: string, init: RequestInit = {}, opts: PaidFetchOptions = {}): Promise<PaidFetchResult> {
+    const first = await this.http(url, init);
+    if (first.status !== 402) return { response: first };
+
+    const required = decodeB64Json<PaymentRequiredBody>(first.headers.get("payment-required"));
+    const req = required?.accepts.find((a) => a.scheme === "aegis") as AegisPaymentRequirements | undefined;
+    if (!required || !req) {
+      throw new AegisError(402, "no_aegis_scheme", `${url} answered 402 without an "aegis" payment option`, required);
+    }
+    if (this.opts.contractId && req.extra.contract !== this.opts.contractId) {
+      throw new AegisError(402, "foreign_contract", `${url} asks for a decision on ${req.extra.contract}`, required);
+    }
+    const amount = formatAmount(BigInt(req.amount));
+    if (opts.maxPrice !== undefined && BigInt(req.amount) > parseAmount(opts.maxPrice)) {
+      throw new AegisError(402, "over_max_price", `${url} costs ${amount}, above maxPrice ${opts.maxPrice}`, required);
+    }
+
+    const intent: PaymentIntent = {
+      serviceId: req.extra.service_id,
+      asset: req.extra.asset_id,
+      amount,
+      purpose: opts.purpose ?? `x402 ${required.resource.url}`,
+      clientRef: req.extra.nonce,
+    };
+    const decision = await this.authorize(intent);
+    if (decision.verdict !== "Approved") {
+      throw new PaymentRefusedError(decision.verdict, decision.reasonCode, decision.decisionId, url);
+    }
+    if (decision.destination !== req.payTo) {
+      // The contract will pay its bound account; if that is not who is asking, do not proceed.
+      throw new AegisError(402, "payee_mismatch", `the contract pays ${String(decision.destination)}, ${url} asks for ${req.payTo}`, required);
+    }
+    await this.waitForSettlement(decision.decisionId, opts.settlementTimeoutMs ?? 90_000);
+
+    const headers = new Headers(init.headers);
+    headers.set(
+      "payment-signature",
+      encodeB64Json({
+        x402Version: 2,
+        accepted: req,
+        payload: { decision_id: decision.decisionId, intent: this.wire(intent) },
+      }),
+    );
+    const paid = await this.http(url, { ...init, headers });
+    return {
+      response: paid,
+      payment: {
+        decisionId: decision.decisionId,
+        amount,
+        payTo: req.payTo,
+        settlement: decodeB64Json<SettlementResponseBody>(paid.headers.get("payment-response")),
+      },
+    };
   }
 
   /** Read a decision back from the gateway (which reads it from the contract). */
