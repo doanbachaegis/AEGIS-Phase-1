@@ -1,12 +1,12 @@
 {
   "schema": "aegis.gateway-registry.v1",
-  "registry_version": 1,
-  "updated_at": "2026-09-04",
+  "registry_version": 2,
+  "updated_at": "2026-12-21",
   "why_this_file_exists": "services.json (repo root) binds service_id -> destination account and is owned by D3. It does NOT carry the two other translations the gateway has to perform, because canonical_intent hashes STRINGS while the contract compares ADDRESSES: agent_id (a string the agent submits) -> the agent's G... account, and asset \"CODE:ISSUER\" -> the asset's SAC C... address (packages/canonical/SPEC.md 5). Both mappings must be public and deterministic or a reviewer cannot recompute intent_hash and line it up against the on-chain Decision.",
   "network": {
     "name": "testnet",
     "passphrase": "Test SDF Network ; September 2015",
-    "contract_id": "CBSKXOYOXTFT3OGEQ6NDJXD3UQPMVK4WMJFUTXRR5CP3IUZAJOSGQBWA"
+    "contract_id": "CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO"
   },
   "agents": [
     {

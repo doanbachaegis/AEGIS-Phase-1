@@ -15,7 +15,7 @@
   "dependencies": {
     "@aegis/canonical": "workspace:*",
     "@aegis/receipt": "workspace:*",
-    "@stellar/stellar-sdk": "^16.3.0"
+    "@stellar/stellar-sdk": "^16.4.1"
   },
   "devDependencies": {
     "@types/node": "^26.4.1"
