@@ -1,6 +1,6 @@
 {
   "schema": "aegis.service-registry.v1",
-  "registry_version": 2,
+  "registry_version": 3,
   "updated_at": "2026-12-21",
   "network": {
     "name": "testnet",
@@ -39,7 +39,21 @@
       "destination": "GB4U7IJPAOXEANDUFEAJHXTBL4YJO7AMVM4Q57D6ABDUMCUXV2C7LLHY",
       "destination_alias": "aegis-merchant-1",
       "active": true
+    },
+    {
+      "service_id": "aegis-data-api",
+      "display_name": "AEGIS sample paid API (quotes, reports)",
+      "destination": "GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF",
+      "destination_alias": "aegis-paid-api-provider",
+      "active": true
+    },
+    {
+      "service_id": "aegis-premium-api",
+      "display_name": "AEGIS sample paid API (premium feed)",
+      "destination": "GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF",
+      "destination_alias": "aegis-paid-api-provider",
+      "active": true
     }
   ],
-  "services_note": "service_id values MUST be exactly the strings in the on-chain Policy.allowed_services; matching is byte-exact. Both services resolve to the same test merchant, because the pilot settles between AEGIS test accounts and providers' own testnet accounts only."
+  "services_note": "service_id values MUST be exactly the strings in the on-chain Policy.allowed_services; matching is byte-exact. openai-api and anthropic-api resolve to the same test merchant; the two aegis-* services are the SOW 2 D2 sample paid API (apps/paid-api), which sells aegis-data-api to pilot agents and aegis-premium-api to no one, as the off-whitelist case, because the pilot settles between AEGIS test accounts and providers' own testnet accounts only."
 }

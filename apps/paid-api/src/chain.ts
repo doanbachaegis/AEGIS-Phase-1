@@ -52,17 +52,19 @@ export class RpcDecisionReader implements DecisionReader {
       reasonCode: ReasonCode[d.reason_code] ?? String(d.reason_code),
       destination: d.destination ?? undefined,
       settled: d.settled,
+      ledgerSeq: d.ledger_seq,
     };
   }
 
   /** The settle() transaction, from the contract's `settled_event` (topics: name, agent, decision_id). */
-  async settlementTx(decisionId: string): Promise<string | undefined> {
+  async settlementTx(decisionId: string, fromLedger?: number): Promise<string | undefined> {
+    // Start at the decision's own ledger: settle() can only come after it. A start
+    // far in the past is not an error, but the RPC scans a bounded range per call
+    // and answers with zero events and a cursor, so follow the cursor a few pages.
     const latest = (await this.server.getLatestLedger()).sequence;
-    const res = await this.server.getEvents({
-      startLedger: Math.max(1, latest - 17_280),
-      filters: [
+    const filters: rpc.Api.EventFilter[] = [
         {
-          type: "contract",
+          type: "contract" as const,
           contractIds: [this.opts.contractId],
           topics: [
             [
@@ -72,9 +74,15 @@ export class RpcDecisionReader implements DecisionReader {
             ],
           ],
         },
-      ],
+      ];
+    let res = await this.server.getEvents({
+      startLedger: Math.max(1, fromLedger ?? latest - 17_280),
+      filters,
       limit: 10,
     });
+    for (let page = 0; page < 8 && res.events.length === 0 && res.cursor; page++) {
+      res = await this.server.getEvents({ cursor: res.cursor, filters, limit: 10 });
+    }
     return res.events[0]?.txHash;
   }
 

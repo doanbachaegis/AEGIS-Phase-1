@@ -125,3 +125,24 @@ describe("AegisAgent.authorize", () => {
     expect(gw.calls.some((c) => c.path === "/v1/intents/submit")).toBe(false);
   });
 });
+
+describe("enroll", () => {
+  it("signs the enrollment message with the agent's own key, pinned to the contract", async () => {
+    let sent: { url: string; body: Record<string, string> } | undefined;
+    const fake = (async (url: string, init?: RequestInit) => {
+      sent = { url, body: JSON.parse(String(init?.body)) as Record<string, string> };
+      return new Response(JSON.stringify({ outcome: "registered" }), { status: 201 });
+    }) as typeof fetch;
+    const out = await agent(fake).enroll();
+    expect(out.outcome).toBe("registered");
+    expect(sent!.url).toBe("https://gw.example/v1/agents/enroll");
+    expect(sent!.body).toMatchObject({ agent_id: "agent-1", address: agentKp.publicKey() });
+    const msg = Buffer.from(`AEGIS-ENROLL-v1:${CONTRACT}:agent-1:${agentKp.publicKey()}`);
+    expect(agentKp.verify(msg, Buffer.from(sent!.body.signature!, "base64"))).toBe(true);
+  });
+
+  it("generates a key the agent can be built from", () => {
+    const k = AegisAgent.generateKey();
+    expect(Keypair.fromSecret(k.secretKey).publicKey()).toBe(k.address);
+  });
+});

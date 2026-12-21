@@ -383,6 +383,16 @@ export class AegisChain {
         if (rpc.Api.isSimulationError(simulation)) {
           const failure = asContractFailure(new Error(simulation.error));
           if (failure) throw new ContractCallError({ ...failure, raw: simulation.error });
+          if (/Error\(Auth,/.test(simulation.error)) {
+            // The agent's signature did not verify. That is the client's to fix,
+            // most often an agent account that does not exist on this network.
+            throw new SubmissionRejectedError(
+              "agent_auth_failed",
+              "the agent's authorization did not verify on chain: the agent's account must exist on this " +
+                "network (fund it) and its own key must sign the entry from /prepare, before validUntilLedger. " +
+                `Host said: ${simulation.error.split("\n")[0]}`,
+            );
+          }
           throw new ChainUnavailableError(`simulation failed: ${simulation.error}`, simulation.error);
         }
         const retval = simulation.result?.retval;
@@ -419,7 +429,13 @@ export class AegisChain {
         hooks.onFinality?.(sent.hash, final.ledger);
         return { decision, txHash: sent.hash, ledgerSeq: final.ledger, submitted: true };
       } catch (e) {
-        if (e instanceof ContractCallError || e instanceof ChainUnavailableError) throw e;
+        if (
+          e instanceof ContractCallError ||
+          e instanceof ChainUnavailableError ||
+          e instanceof SubmissionRejectedError
+        ) {
+          throw e;
+        }
         const failure = asContractFailure(e);
         if (failure) throw new ContractCallError(failure);
         throw new ChainUnavailableError(
@@ -555,6 +571,58 @@ export class AegisChain {
     } catch (e) {
       rethrow(e);
     }
+  }
+
+  /**
+   * `register_agent(policy)`, owner-only on chain. Phase 2 pilot enrollment
+   * (./enroll.ts) is the only caller; it decides the policy, never the client.
+   */
+  async registerAgent(policy: ChainPolicy): Promise<{ version: number; txHash: string | undefined }> {
+    const signer = this.ownerSigner;
+    const owner = this.ownerAddress;
+    if (!signer || !owner) {
+      throw new ChainUnavailableError(
+        "register_agent() is owner-only on chain and OWNER_SECRET is not configured",
+        "OWNER_SECRET missing",
+      );
+    }
+    return this.mutex.run(signer.address, async () => {
+      let txHash: string | undefined;
+      try {
+        const tx = await this.writeClient(signer).register_agent(
+          {
+            policy: {
+              agent: policy.agent,
+              owner,
+              allowed_asset: policy.allowedAsset,
+              allowed_services: policy.allowedServices,
+              approval_threshold: policy.approvalThreshold,
+              cumulative_window_cap: policy.cumulativeWindowCap,
+              per_intent_cap: policy.perIntentCap,
+              window_seconds: policy.windowSeconds,
+              status: policy.status,
+              version: policy.version,
+            },
+          },
+          this.methodOptions,
+        );
+        useAbiErrorNames(tx);
+        assertSimulationOk(tx);
+        const watcher = new (class extends contract.Watcher {
+          override onSubmitted(response?: { hash?: string }): void {
+            if (response?.hash) txHash = response.hash;
+          }
+          override onProgress(): void {}
+        })();
+        const sent = await tx.signAndSend({ watcher });
+        return { version: unwrap(sent.result), txHash };
+      } catch (e) {
+        if (e instanceof ContractCallError) throw e;
+        const failure = asContractFailure(e);
+        if (failure) throw new ContractCallError(failure);
+        throw new ChainUnavailableError(e instanceof Error ? e.message : String(e), raw(e));
+      }
+    });
   }
 
   async getPolicy(agentAddress: string): Promise<ChainPolicy> {

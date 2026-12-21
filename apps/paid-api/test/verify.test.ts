@@ -79,6 +79,18 @@ const pay = (over: Partial<WireIntent> = {}, decisionId = DID): PaymentPayload =
 });
 
 describe("verifyPayment", () => {
+  it("searches for the settlement from the decision's own ledger", async () => {
+    const { book, chain } = setup(decision({ ledgerSeq: 6_368_000 }));
+    let from: number | undefined;
+    chain.settlementTx = async (_id, fromLedger) => {
+      from = fromLedger;
+      return "ef".repeat(32);
+    };
+    const v = await verifyPayment(pay(), RESOURCE, book, chain, NOW);
+    expect(v).toMatchObject({ ok: true, settlementTx: "ef".repeat(32) });
+    expect(from).toBe(6_368_000);
+  });
+
   it("accepts an Approved, settled decision for this challenge, once", async () => {
     const { book, chain } = setup();
     const v = await verifyPayment(pay(), RESOURCE, book, chain, NOW);

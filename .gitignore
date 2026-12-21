@@ -22,3 +22,6 @@ docs/*.pdf
 # Pitch/overview decks dropped at the repo root. Wildcarded on purpose: the next
 # revision lands as "AEGIS v2.pdf" and would otherwise be committed by accident.
 AEGIS*.pdf
+
+# Runtime state: pilot enrollments (apps/gateway/src/enroll.ts) and executor files.
+.data/

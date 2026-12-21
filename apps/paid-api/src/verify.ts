@@ -21,12 +21,14 @@ export interface OnChainDecision {
   reasonCode: string;
   destination: string | undefined;
   settled: boolean;
+  /** Ledger the decision was written in; where the settlement search starts. */
+  ledgerSeq?: number | undefined;
 }
 
 export interface DecisionReader {
   getDecision(decisionId: string): Promise<OnChainDecision | undefined>;
   /** The settle() transaction for a decision, from contract events. */
-  settlementTx(decisionId: string): Promise<string | undefined>;
+  settlementTx(decisionId: string, fromLedger?: number): Promise<string | undefined>;
 }
 
 export interface Challenge {
@@ -152,7 +154,7 @@ async function judge(
 
   let settlementTx: string | undefined;
   try {
-    settlementTx = await chain.settlementTx(decisionId);
+    settlementTx = await chain.settlementTx(decisionId, d.ledgerSeq);
   } catch {
     settlementTx = undefined;
   }

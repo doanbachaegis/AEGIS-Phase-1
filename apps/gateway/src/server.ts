@@ -21,12 +21,15 @@ import { asContractFailure, httpForContractFailure, reasonName, verdictName } fr
 import { openStore, type IntentStore } from "./db/store.js";
 import { jsonSafe } from "./json.js";
 import { Registry } from "./registry.js";
+import { DEFAULT_PILOT_POLICY, EnrollmentBook, enrollAgent, enrollMessage, type PilotPolicy } from "./enroll.js";
+import { KeyedMutex } from "./mutex.js";
 import { defaultConsoleRoot, registerConsole } from "./staticConsole.js";
 import { registerWriteAuth } from "./writeAuth.js";
 import { RpcWorkerChain, SettlementWorker, loadWorkerConfig, runWorker } from "@aegis/worker";
 import {
   ApprovalsQuery,
   DecisionIdParam,
+  EnrollRequest,
   IntentHashParam,
   IntentRequest,
   ResolveRequest,
@@ -102,6 +105,8 @@ export interface Services {
   store: IntentStore;
   /** Present when WORKER_SECRET is set and the settlement worker runs in this process. */
   worker?: SettlementWorker | undefined;
+  /** Phase 2 pilot enrollment. Absent in tests that do not exercise it. */
+  enrollment?: { book: EnrollmentBook; pilot: PilotPolicy } | undefined;
 }
 
 const nowMs = () => performance.now();
@@ -153,6 +158,17 @@ function chainErrorResponse(e: unknown): {
       alert: mapping.alert,
       raw: e.failure.raw,
       contractError: e.failure.name,
+    };
+  }
+  if (e instanceof SubmissionRejectedError) {
+    // A signed submission the agent has to fix: wrong call, unsigned entry, or a
+    // signature the chain did not accept. Not an alert; nothing of ours failed.
+    return {
+      status: 400,
+      body: { error: e.code, detail: e.message },
+      alert: false,
+      raw: e.message,
+      contractError: undefined,
     };
   }
   if (e instanceof ChainUnavailableError) {
@@ -394,6 +410,9 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
         finalityMs: timings.finality_ms,
       });
 
+      // Pilot metrics (SOW 2, D3): only decisions the chain actually wrote count.
+      if (result.submitted) svc.enrollment?.book.noteDecision(body.agent_id, new Date());
+
       // ---- transcript record 2 of 3 ----
       req.log.info(
         jsonSafe({
@@ -590,6 +609,77 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
         return reply.code(400).send({ error: e.code, detail: e.message, intent_hash: it.intentHex });
       }
       throw e;
+    }
+  });
+
+  // ----------------------------------------------------------------- agents
+
+  /**
+   * The public agent_id -> address table (SPEC.md 5): registry.json rows plus
+   * pilot enrollments. A reviewer needs it to recompute any intent_hash.
+   */
+  app.get("/v1/agents", async () => {
+    const enrolled = new Set(svc.enrollment?.book.list.map((r) => r.agent_id) ?? []);
+    return {
+      contract_id: config.contractId,
+      agents: registry.agentList.map((a) => {
+        const row = svc.enrollment?.book.list.find((r) => r.agent_id === a.agentId);
+        return {
+          agent_id: a.agentId,
+          address: a.address,
+          active: a.active,
+          source: enrolled.has(a.agentId) ? "enrolled" : "registry.json",
+          ...(row
+            ? {
+                enrolled_at: row.enrolled_at,
+                first_decision_at: row.first_decision_at ?? null,
+                decisions: row.decisions ?? 0,
+              }
+            : {}),
+        };
+      }),
+      enrollment: svc.enrollment
+        ? {
+            open: chain.ownerAddress !== undefined,
+            message_format: enrollMessage(config.contractId, "{agent_id}", "{address}"),
+            enrolled: svc.enrollment.book.list.length,
+            max_agents: svc.enrollment.pilot.maxAgents,
+            allowed_services: svc.enrollment.pilot.allowedServices,
+          }
+        : { open: false },
+    };
+  });
+
+  const enrollLock = new KeyedMutex();
+  /** Pilot enrollment (SOW 2, D3). Behind the write key like every POST; see ./enroll.ts. */
+  app.post("/v1/agents/enroll", async (req, reply) => {
+    const enrollment = svc.enrollment;
+    if (!enrollment || chain.ownerAddress === undefined) {
+      return reply.code(503).send({ error: "enrollment_closed", detail: "this gateway does not enroll agents" });
+    }
+    const parsed = EnrollRequest.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "invalid_enrollment", detail: parsed.error.issues });
+    }
+    const policyAsset = registry.assetList.find((a) => a.policyAsset);
+    if (!policyAsset) {
+      return reply.code(500).send({ error: "no_policy_asset", detail: "registry.json marks no policy asset" });
+    }
+    try {
+      const result = await enrollLock.run("enroll", () =>
+        enrollAgent(parsed.data, {
+          contractId: config.contractId,
+          policyAssetSac: policyAsset.sac,
+          pilot: enrollment.pilot,
+          chain,
+          registry,
+          book: enrollment.book,
+        }),
+      );
+      if (result.status === 201) req.log.info(result.body, "pilot agent enrolled");
+      return reply.code(result.status).send(jsonSafe(result.body));
+    } catch (e) {
+      return sendChainError(reply, req, e);
     }
   });
 
@@ -949,6 +1039,23 @@ export async function buildServer(config: GatewayConfig): Promise<FastifyInstanc
   registerWriteAuth(app, config.writeKey);
 
   const registry = Registry.load(config.registryPath, config.servicesPath, config.contractId);
+  // Pilot enrollments (./enroll.ts) join the registry before any route can see it.
+  const enrollment = {
+    book: new EnrollmentBook(config.enrolledAgentsPath),
+    pilot: {
+      ...DEFAULT_PILOT_POLICY,
+      ...(config.enrollServices ? { allowedServices: config.enrollServices } : {}),
+      ...(config.enrollMax !== undefined ? { maxAgents: config.enrollMax } : {}),
+    },
+  };
+  for (const row of enrollment.book.list) {
+    try {
+      registry.addAgent({ agentId: row.agent_id, address: row.address, alias: undefined, active: true });
+    } catch (e) {
+      app.log.warn({ agent_id: row.agent_id, err: String(e) }, "enrolled agent conflicts with registry.json; skipped");
+    }
+  }
+
   const agentSigner = new InProcessAgentSigner(config.agentSecrets, config.networkPassphrase);
 
   if (agentSigner.addresses.length > 0) {
@@ -1016,7 +1123,7 @@ export async function buildServer(config: GatewayConfig): Promise<FastifyInstanc
     app.log.info({ fee_payer: workerConfig.worker.publicKey() }, "settlement worker enabled");
   }
 
-  registerRoutes(app, { config, registry, chain, store, worker });
+  registerRoutes(app, { config, registry, chain, store, worker, enrollment });
   app.addHook("onClose", async () => {
     workerStop.abort();
     await store.close();

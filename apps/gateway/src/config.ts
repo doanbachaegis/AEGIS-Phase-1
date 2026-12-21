@@ -56,6 +56,10 @@ export interface GatewayConfig {
    * them — see ./writeAuth.ts. Reads never consult it.
    */
   writeKey: string | undefined;
+  /** Phase 2 pilot enrollment (./enroll.ts). Undefined path keeps enrollments in memory only. */
+  enrolledAgentsPath: string | undefined;
+  enrollServices: string[] | undefined;
+  enrollMax: number | undefined;
 }
 
 const req = (env: NodeJS.ProcessEnv, name: string): string => {
@@ -159,5 +163,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     txTimeoutSeconds: Number(env.TX_TIMEOUT_SECONDS ?? 45),
     corsOrigins: parseCorsOrigins(env.CORS_ORIGIN),
     writeKey: readWriteKey(env.AEGIS_WRITE_KEY),
+    enrolledAgentsPath:
+      env.ENROLLED_AGENTS_PATH === ""
+        ? undefined
+        : resolve(env.ENROLLED_AGENTS_PATH ?? resolve(import.meta.dirname, "../.data/enrolled-agents.json")),
+    enrollServices: env.ENROLL_SERVICES
+      ? env.ENROLL_SERVICES.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined,
+    enrollMax: env.ENROLL_MAX ? Number(env.ENROLL_MAX) : undefined,
   };
 }

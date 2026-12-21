@@ -64,6 +64,15 @@ export const SubmitRequest = z.object({
 
 export type SubmitRequest = z.infer<typeof SubmitRequest>;
 
+/** POST /v1/agents/enroll (Phase 2 pilot). Format checks live in ./enroll.ts. */
+export const EnrollRequest = z.object({
+  agent_id: bounded(48, 1),
+  address: bounded(56, 1),
+  signature: bounded(128, 1),
+});
+
+export type EnrollRequest = z.infer<typeof EnrollRequest>;
+
 /**
  * POST /v1/decisions/:id/resolve — the human approver path (SOW §4.1 D2, §6.3).
  *

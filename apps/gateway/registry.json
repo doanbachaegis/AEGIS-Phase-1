@@ -15,6 +15,13 @@
       "alias": "aegis-agent-1",
       "active": true,
       "note": "agent_id is the UTF-8 string hashed into canonical_intent field 2. address is what the contract stores in Decision.agent and require_auth()s. Nothing on-chain links the two; this row is the binding, exactly as SPEC.md 5 is the binding for asset."
+    },
+    {
+      "agent_id": "agent-2",
+      "address": "GAQSABWJJBBY5NDCYNJJFVHQNUOQ2L662GC5Z27E6UCEOVZOQVTMRNZI",
+      "alias": "aegis-agent-2",
+      "active": true,
+      "note": "Phase 2 D2 test agent with its own key. Whitelisted for aegis-data-api only; revoked during the D2 run to show a revoked agent gets no payment."
     }
   ],
   "assets": [

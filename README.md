@@ -151,6 +151,38 @@ a code change.
 > `resolved_policy_version`. **It is history, not the current deployment** — no evidence in
 > `evidence/` refers to it.
 
+## Phase 2 (SOW 2), branch `phase-2`
+
+Contract [`CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO`](https://stellar.expert/explorer/testnet/contract/CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO)
+on testnet. The Phase 1 contract and its evidence above stay readable and unchanged.
+
+| | Deliverable | Status |
+|---|---|---|
+| D1 | Agent-signed intents, destination bound on chain, settlement worker | done: 20/20 agent-signed, 10/10 wrong destinations refused on chain, 10/10 settled within 60 s (max 30 s), 10/10 replays refused. [`evidence/p2-d1/results.md`](evidence/p2-d1/results.md) |
+| D2 | x402 payment gate and sample paid API | done: 15/15 approved calls paid and served, 5/5 refused with no payment. [`evidence/p2-d2/results.md`](evidence/p2-d2/results.md) |
+| D3 | SDK, quickstart, pilot | built: `packages/sdk`, [`docs/QUICKSTART.md`](docs/QUICKSTART.md), pilot enrollment, interview guide and feedback form in [`docs/pilot/`](docs/pilot/). Interviews and the pilot itself have not started. |
+
+What changed from Phase 1:
+
+- **The contract moves the money.** `settle(decision_id, destination)` pays an Approved
+  decision from the treasury allowance to the destination bound to the service with
+  `set_service`, and refuses any other account (`DestinationMismatch`). It is permissionless;
+  `apps/worker` calls it. `DECISIONS.md` #11.
+- **Agents sign their own authorization.** `POST /v1/intents/prepare` and `/submit`: the gateway
+  holds no agent key (`agent_keys_held: false` on `/health`). `DECISIONS.md` #13.
+- **The memo commitment is an event field.** Soroban transactions cannot carry a memo from
+  protocol 25, so `SettledEvent.memo_hash` carries it. `DECISIONS.md` #12.
+- **x402.** `apps/paid-api` answers 402 with a custom `aegis` scheme and serves only against an
+  Approved, settled decision for its own challenge, price and account. `@aegis/sdk`
+  `fetchPaid()` is the client side.
+- **Pilot enrollment.** `POST /v1/agents/enroll` (write key; the agent signs
+  `AEGIS-ENROLL-v1:{contract}:{agent_id}:{address}`) registers a fixed pilot policy for the
+  agent's own key. `GET /v1/agents` publishes the agent_id to address table and pilot usage;
+  `scripts/p2-d3-metrics.py` turns it into the D3 numbers.
+
+Check any Phase 2 payment from its transaction hash alone:
+`pnpm --filter @aegis/verifier exec aegis-verify-settlement --tx <hash>`.
+
 ## Design decisions, and what the SOW still gets wrong
 
 `DECISIONS.md` — `#1`–`#4` (the ABI questions) and `#5` (asset representation) are **settled as of

@@ -114,6 +114,45 @@ export class AegisAgent {
     return this.keypair.publicKey();
   }
 
+  /** A fresh agent key. Keep `secretKey` where only the agent can read it. */
+  static generateKey(): { secretKey: string; address: string } {
+    const kp = Keypair.random();
+    return { secretKey: kp.secret(), address: kp.publicKey() };
+  }
+
+  /**
+   * Create the agent's account on testnet through friendbot. The contract checks
+   * the agent's signature against its account, so the account has to exist.
+   * Idempotent: an account that already exists is left alone.
+   */
+  async fundOnTestnet(horizonUrl = "https://horizon-testnet.stellar.org"): Promise<"created" | "exists"> {
+    const probe = await this.http(`${horizonUrl}/accounts/${this.address}`);
+    if (probe.ok) return "exists";
+    const res = await this.http(`https://friendbot.stellar.org/?addr=${encodeURIComponent(this.address)}`);
+    if (!res.ok) throw new AegisError(res.status, "friendbot_failed", await res.text(), null);
+    return "created";
+  }
+
+  /**
+   * Enroll this key under `agentId` with the gateway's pilot policy. Proves key
+   * possession by signing `AEGIS-ENROLL-v1:{contract}:{agent_id}:{address}`.
+   * Enrolling again with the same id and key is a no-op.
+   */
+  async enroll(): Promise<Record<string, unknown>> {
+    let contractId = this.opts.contractId;
+    if (!contractId) {
+      const res = await this.http(`${this.base}/health`);
+      contractId = String(((await res.json()) as { contract_id?: string }).contract_id ?? "");
+      if (!contractId) throw new AegisError(res.status, "no_contract", "gateway /health reported no contract_id", null);
+    }
+    const message = `AEGIS-ENROLL-v1:${contractId}:${this.opts.agentId}:${this.address}`;
+    return this.post("/v1/agents/enroll", {
+      agent_id: this.opts.agentId,
+      address: this.address,
+      signature: this.keypair.sign(Buffer.from(message, "utf8")).toString("base64"),
+    });
+  }
+
   /** The intent hash, computed locally from the canonical bytes (packages/canonical/SPEC.md). */
   intentHash(intent: PaymentIntent): string {
     return toHex(intentHash(this.canonical(intent)));
