@@ -4,7 +4,8 @@
   "type": "module",
   "private": true,
   "bin": {
-    "aegis-verify": "./dist/cli.js"
+    "aegis-verify": "./dist/cli.js",
+    "aegis-verify-settlement": "./dist/cli-settlement.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

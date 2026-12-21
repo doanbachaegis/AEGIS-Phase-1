@@ -29,6 +29,8 @@ export interface ChainDecision {
   reasonCode: string;
   originalReasonCode: string;
   ledgerSeq: number;
+  /** Phase 2: the account settle() may pay, bound on chain. Absent on a Phase 1 contract. */
+  destination?: string | undefined;
   resolved: boolean;
   settled: boolean;
 }
@@ -45,11 +47,19 @@ export interface ChainReader {
    * ledger entry and do not move this number.
    */
   decisionEntryLastModifiedLedger(decisionId: Uint8Array): Promise<number | "not-found">;
+  /** Phase 2 views. `undefined` when the contract has none configured. */
+  treasury(): Promise<string | undefined>;
+  serviceDestination(serviceId: string): Promise<string | undefined>;
 }
 
 interface ContractViews {
   get_decision: (args: { decision_id: Buffer }) => Promise<contract.AssembledTransaction<contract.Result<unknown>>>;
   memo_hash: (args: { decision_id: Buffer }) => Promise<contract.AssembledTransaction<contract.Result<unknown>>>;
+}
+
+interface Phase2Views {
+  get_treasury: () => Promise<contract.AssembledTransaction<unknown>>;
+  get_service: (args: { service_id: string }) => Promise<contract.AssembledTransaction<unknown>>;
 }
 
 /** `Error::DecisionNotFound` — contracts/authorization/src/error.rs. */
@@ -60,9 +70,9 @@ export async function connect(
   rpcUrl: string,
   networkPassphrase: string,
 ): Promise<ChainReader> {
-  let client: contract.Client & ContractViews;
+  let client: contract.Client & ContractViews & Phase2Views;
   try {
-    client = await contract.Client.from<ContractViews>({ contractId, rpcUrl, networkPassphrase });
+    client = await contract.Client.from<ContractViews & Phase2Views>({ contractId, rpcUrl, networkPassphrase });
   } catch (e) {
     throw new SourceUnavailableError(
       `could not load the contract ABI for ${contractId} from ${rpcUrl}`,
@@ -74,7 +84,19 @@ export async function connect(
   // is never a number this tool made up: `Verdict` could be renumbered by a
   // redeploy and the output would follow the deployed contract, not our memory.
   const enums = readEnums(client.spec);
-  const server = new rpc.Server(rpcUrl);
+  const server = new rpc.Server(rpcUrl, { allowHttp: rpcUrl.startsWith("http://") });
+
+  const optionalView = async (run: () => Promise<contract.AssembledTransaction<unknown>>, what: string) => {
+    if (typeof (client as Partial<Phase2Views>)[what as keyof Phase2Views] !== "function") {
+      throw new SourceUnavailableError(`contract ${contractId} has no ${what} view (a Phase 1 contract?)`);
+    }
+    try {
+      const v = (await run()).result;
+      return v === null || v === undefined ? undefined : String(v);
+    } catch (e) {
+      throw new SourceUnavailableError(`Soroban RPC call ${what} failed`, { cause: e });
+    }
+  };
 
   const call = async (
     method: keyof ContractViews,
@@ -98,6 +120,10 @@ export async function connect(
   };
 
   return {
+    treasury: () => optionalView(() => client.get_treasury(), "get_treasury"),
+    serviceDestination: (serviceId) =>
+      optionalView(() => client.get_service({ service_id: serviceId }), "get_service"),
+
     async getDecision(decisionId) {
       const raw = await call("get_decision", decisionId);
       return raw === "not-found" ? "not-found" : decodeDecision(raw, enums);
@@ -187,6 +213,7 @@ function decodeDecision(raw: unknown, enums: EnumTable): ChainDecision {
     reasonCode: enumName(enums, "ReasonCode", d["reason_code"]),
     originalReasonCode: enumName(enums, "ReasonCode", d["original_reason_code"]),
     ledgerSeq: Number(d["ledger_seq"]),
+    destination: d["destination"] === undefined || d["destination"] === null ? undefined : String(d["destination"]),
     resolved: d["resolved"] === true,
     settled: d["settled"] === true,
   };
