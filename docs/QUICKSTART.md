@@ -12,7 +12,9 @@ This guide takes you from no key to a paid API call. It takes about ten minutes.
 - Node.js 22 or newer and pnpm 9 or newer
 - The pilot values from the AEGIS team:
   - `AEGIS_GATEWAY_URL`: the gateway
-  - `AEGIS_API_KEY`: the pilot write key
+  - `AEGIS_API_KEY`: your own pilot API key. It is issued to you alone: do not
+    share it. It enrolls up to 3 agents, and it can submit payments only for the
+    agents you enrolled with it
   - `PAID_API_URL`: the sample paid API
 
 Everything runs on testnet. No real money moves.
@@ -31,7 +33,7 @@ Pick an agent id: 3 to 48 characters, lowercase letters, digits and dashes.
 
 ```sh
 export AEGIS_GATEWAY_URL=<gateway-url>
-export AEGIS_API_KEY=<pilot-key>
+export AEGIS_API_KEY=<your-api-key>
 export PAID_API_URL=<paid-api-url>
 export AEGIS_AGENT_ID=acme-research-bot
 
@@ -141,6 +143,10 @@ pnpm --filter @aegis/verifier exec aegis-verify-settlement --tx <hash>
 | Error | Fix |
 |---|---|
 | `401 unauthorized` | Check `AEGIS_API_KEY` |
+| `401 key_revoked` | Your key was revoked. Ask the AEGIS team for a new one |
+| `403 agent_not_yours` | That agent id was enrolled with another API key. Use one of yours |
+| `403 forbidden_for_participant_key` | A pilot key enrolls agents and submits payments, nothing else |
+| `participant_full` | Your key has enrolled its agents. Ask the AEGIS team for more |
 | `bad_signature` on enroll | `AEGIS_AGENT_SECRET` does not match the key you enrolled |
 | `agent_id_taken` | That id belongs to another key. Pick a new id |
 | `pilot_full` | The pilot is full. Tell the AEGIS team |

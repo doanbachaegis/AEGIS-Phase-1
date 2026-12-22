@@ -5,8 +5,9 @@
 
 Counts only agents that enrolled through POST /v1/agents/enroll (source
 "enrolled"), except "smoke-*" ids, which are the team's deploy checks; the team's own agents in registry.json are not pilot users.
-An integration is an enrolled agent with at least one decision written on
-chain. Time to first decision runs from enrollment to that first decision.
+An agent integration is a participant (one pilot API key, shown by its
+anonymous key id) with at least one enrolled agent that has a decision written
+on chain; agents enrolled with the operator key count one each. Time to first decision runs from enrollment to that first decision.
 API-provider integrations are not visible here and are listed by hand in
 evidence/p2-d3/providers.md.
 """
@@ -25,6 +26,8 @@ ts = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00"))
 # "smoke-*" ids are the team's own deploy checks, never pilot users.
 pilot = [a for a in table["agents"] if a.get("source") == "enrolled" and not a["agent_id"].startswith("smoke-")]
 active = [a for a in pilot if a.get("decisions", 0) > 0]
+integrations = {a.get("participant") or f"agent:{a['agent_id']}" for a in active}
+participants = {a.get("participant") for a in pilot if a.get("participant")}
 minutes = sorted(
     (ts(a["first_decision_at"]) - ts(a["enrolled_at"])).total_seconds() / 60
     for a in active
@@ -41,17 +44,18 @@ lines = [
     "",
     "| Metric | Value | Target |",
     "|---|---|---|",
+    f"| Participants (pilot API keys with an enrolled agent) | {len(participants)} | |",
     f"| Agents enrolled | {len(pilot)} | |",
-    f"| Agent integrations (enrolled, at least one on-chain decision) | {len(active)} | at least 5, with providers |",
+    f"| Agent integrations (participants with an on-chain decision) | {len(integrations)} | at least 5, with providers |",
     f"| Median time from enrollment to first decision | {f'{statistics.median(minutes):.1f} min' if minutes else 'n/a'} | reported |",
     f"| Decisions by pilot agents | {sum(a.get('decisions', 0) for a in pilot)} | |",
     "",
-    "| agent_id | Address | Enrolled | First decision | Decisions |",
-    "|---|---|---|---|---|",
+    "| agent_id | Participant | Address | Enrolled | First decision | Decisions |",
+    "|---|---|---|---|---|---|",
 ]
 for a in sorted(pilot, key=lambda a: a["enrolled_at"]):
     lines.append(
-        f"| `{a['agent_id']}` | `{a['address'][:8]}...` | {a['enrolled_at'][:16]} | "
+        f"| `{a['agent_id']}` | `{a.get('participant') or '-'}` | `{a['address'][:8]}...` | {a['enrolled_at'][:16]} | "
         f"{(a.get('first_decision_at') or '-')[:16]} | {a.get('decisions', 0)} |"
     )
 text = "\n".join(lines) + "\n"

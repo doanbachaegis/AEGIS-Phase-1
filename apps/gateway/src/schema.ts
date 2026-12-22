@@ -98,3 +98,11 @@ export const IntentHashParam = z.object({ intent_hash: Hash32Hex });
 export const ApprovalsQuery = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
+
+/** POST /v1/admin/keys: issue a participant API key. */
+export const IssueKeyRequest = z.object({
+  label: z.string().trim().min(1).max(64),
+  max_agents: z.number().int().min(1).max(25).optional(),
+});
+
+export type IssueKeyRequest = z.infer<typeof IssueKeyRequest>;

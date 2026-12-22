@@ -184,6 +184,11 @@ What changed from Phase 1:
   `AEGIS-ENROLL-v1:{contract}:{agent_id}:{address}`) registers a fixed pilot policy for the
   agent's own key. `GET /v1/agents` publishes the agent_id to address table and pilot usage;
   `scripts/p2-d3-metrics.py` turns it into the D3 numbers.
+- **Per-participant API keys.** Each pilot participant gets their own key
+  (`scripts/p2-participant-keys.ts --issue`), stored by the gateway as a SHA-256 only. A key
+  enrolls a capped number of agents, submits intents only for those, and cannot resolve or
+  reach `/v1/admin`; revoking it cuts off one participant. `AEGIS_WRITE_KEY` stays the
+  operator's key. The key id is the participant's anonymous identity in `GET /v1/agents`.
 - **API providers.** `@aegis/provider` (`AegisPaywall`, with middleware for Express and
   node:http) is the gate the sample paid API runs on; [`docs/PROVIDER_QUICKSTART.md`](docs/PROVIDER_QUICKSTART.md).
   `scripts/p2-onboard-provider.ts` binds a provider's service on chain and whitelists it for

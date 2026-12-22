@@ -79,6 +79,8 @@ export interface EnrolledAgent {
   address: string;
   enrolled_at: string;
   register_tx: string | null;
+  /** Key id of the participant key that enrolled it (./participantKeys.ts); absent for the operator. */
+  participant?: string | undefined;
   /** Pilot metrics: when this agent's first on-chain decision landed, and how many. */
   first_decision_at?: string | undefined;
   decisions?: number | undefined;
@@ -102,6 +104,11 @@ export class EnrollmentBook {
   add(row: EnrolledAgent): void {
     this.rows = [...this.rows.filter((r) => r.agent_id !== row.agent_id), row];
     this.save();
+  }
+
+  /** The participant key that owns an enrolled agent, if any. */
+  ownerOf(agentId: string): string | undefined {
+    return this.rows.find((r) => r.agent_id === agentId)?.participant;
   }
 
   /** Count a decision for an enrolled agent. Agents from registry.json are not pilot users. */
@@ -142,6 +149,8 @@ export interface EnrollDeps {
   chain: EnrollChain;
   registry: EnrollRegistry;
   book: EnrollmentBook;
+  /** The participant key making the call; absent when the operator enrolls. */
+  participant?: { keyId: string; maxAgents: number } | undefined;
   now?: () => Date;
 }
 
@@ -213,10 +222,26 @@ export async function enrollAgent(req: EnrollRequest, deps: EnrollDeps): Promise
     return bad(409, "address_taken", `address is already enrolled as "${other.agentId}"`);
   }
   if (existing) {
+    const owner = deps.book.list.find((r) => r.agent_id === req.agent_id)?.participant;
+    if (deps.participant && owner !== deps.participant.keyId) {
+      // The same key can enroll under two API keys only if both participants hold it;
+      // the agent stays with whoever enrolled it first.
+      return bad(409, "agent_id_taken", `agent_id "${req.agent_id}" belongs to another participant`);
+    }
     return { status: 200, body: enrolledBody(req, deps, null, "already_enrolled") };
   }
   if (deps.book.list.length >= deps.pilot.maxAgents) {
     return bad(429, "pilot_full", `this gateway enrolls at most ${deps.pilot.maxAgents} pilot agents`);
+  }
+  if (deps.participant) {
+    const mine = deps.book.list.filter((r) => r.participant === deps.participant!.keyId).length;
+    if (mine >= deps.participant.maxAgents) {
+      return bad(
+        429,
+        "participant_full",
+        `this API key may enroll at most ${deps.participant.maxAgents} agents; ask the AEGIS team for more`,
+      );
+    }
   }
 
   let onChain: ChainPolicy | undefined;
@@ -243,6 +268,7 @@ export async function enrollAgent(req: EnrollRequest, deps: EnrollDeps): Promise
     address: req.address,
     enrolled_at: (deps.now?.() ?? new Date()).toISOString(),
     register_tx: txHash,
+    ...(deps.participant ? { participant: deps.participant.keyId } : {}),
   });
   return { status: 201, body: enrolledBody(req, deps, txHash, onChain ? "readopted" : "registered") };
 }

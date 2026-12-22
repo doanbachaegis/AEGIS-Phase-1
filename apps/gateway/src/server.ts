@@ -24,10 +24,12 @@ import { Registry } from "./registry.js";
 import { DEFAULT_PILOT_POLICY, EnrollmentBook, enrollAgent, enrollMessage, type PilotPolicy } from "./enroll.js";
 import { KeyedMutex } from "./mutex.js";
 import { defaultConsoleRoot, registerConsole } from "./staticConsole.js";
+import { ParticipantKeyBook } from "./participantKeys.js";
 import { registerWriteAuth } from "./writeAuth.js";
 import { RpcWorkerChain, SettlementWorker, loadWorkerConfig, runWorker } from "@aegis/worker";
 import {
   ApprovalsQuery,
+  IssueKeyRequest,
   DecisionIdParam,
   EnrollRequest,
   IntentHashParam,
@@ -107,6 +109,8 @@ export interface Services {
   worker?: SettlementWorker | undefined;
   /** Phase 2 pilot enrollment. Absent in tests that do not exercise it. */
   enrollment?: { book: EnrollmentBook; pilot: PilotPolicy } | undefined;
+  /** Per-participant API keys. Absent in tests that do not exercise them. */
+  participants?: ParticipantKeyBook | undefined;
 }
 
 const nowMs = () => performance.now();
@@ -263,6 +267,8 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
      * reports the key itself, only which of the two states the process is in.
      */
     writes: config.writeKey === undefined ? "disabled" : "protected",
+    /** Pilot API keys issued and not revoked. Count only: who holds them is operator-side. */
+    participant_keys: svc.participants ? svc.participants.list.filter((k) => k.revoked_at === null).length : null,
     /** Phase 2: agents sign their own authorization; this gateway holds no agent key. */
     agent_keys_held: chain.holdsAgentKeys,
     settlement_worker: svc.worker
@@ -300,6 +306,16 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
         error: "unknown_agent",
         detail: `agent_id "${body.agent_id}" is not in the gateway registry`,
         known_agents: registry.agentList.filter((a) => a.active).map((a) => a.agentId),
+      });
+    }
+    // A participant key acts only for the agents it enrolled. The agent's own signature
+    // already stops anyone spending as it; this stops one participant's key from
+    // spending another's window, burning its fees, or muddying its metrics.
+    const caller = req.aegisCaller;
+    if (caller?.kind === "participant" && svc.enrollment?.book.ownerOf(body.agent_id) !== caller.keyId) {
+      return reply.code(403).send({
+        error: "agent_not_yours",
+        detail: `agent_id "${body.agent_id}" was not enrolled with this API key`,
       });
     }
     const asset = registry.asset(body.asset);
@@ -672,6 +688,8 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
           ...(row
             ? {
                 enrolled_at: row.enrolled_at,
+                /** Anonymous key id of the participant that enrolled it; null when the operator did. */
+                participant: row.participant ?? null,
                 first_decision_at: row.first_decision_at ?? null,
                 decisions: row.decisions ?? 0,
               }
@@ -691,6 +709,12 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
   });
 
   const enrollLock = new KeyedMutex();
+  const participantOf = (req: FastifyRequest): { keyId: string; maxAgents: number } | undefined => {
+    const c = req.aegisCaller;
+    if (c?.kind !== "participant") return undefined;
+    const row = svc.participants?.get(c.keyId);
+    return { keyId: c.keyId, maxAgents: row?.max_agents ?? config.participantMaxAgents };
+  };
   /** Pilot enrollment (SOW 2, D3). Behind the write key like every POST; see ./enroll.ts. */
   app.post("/v1/agents/enroll", async (req, reply) => {
     const enrollment = svc.enrollment;
@@ -714,6 +738,7 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
           chain,
           registry,
           book: enrollment.book,
+          participant: participantOf(req),
         }),
       );
       if (result.status === 201) req.log.info(result.body, "pilot agent enrolled");
@@ -721,6 +746,57 @@ export function registerRoutes(app: FastifyInstance, svc: Services): void {
     } catch (e) {
       return sendChainError(reply, req, e);
     }
+  });
+
+  // ------------------------------------------------------------------ admin
+  // Every /v1/admin route needs AEGIS_WRITE_KEY, reads included (./writeAuth.ts).
+
+  const keyView = (k: { key_id: string; label: string; created_at: string; revoked_at: string | null; max_agents: number }) => {
+    const agents = svc.enrollment?.book.list.filter((r) => r.participant === k.key_id) ?? [];
+    return {
+      key_id: k.key_id,
+      label: k.label,
+      created_at: k.created_at,
+      revoked_at: k.revoked_at,
+      max_agents: k.max_agents,
+      agents: agents.map((a) => ({
+        agent_id: a.agent_id,
+        address: a.address,
+        enrolled_at: a.enrolled_at,
+        first_decision_at: a.first_decision_at ?? null,
+        decisions: a.decisions ?? 0,
+      })),
+    };
+  };
+
+  app.post("/v1/admin/keys", async (req, reply) => {
+    const book = svc.participants;
+    if (!book) return reply.code(503).send({ error: "participant_keys_disabled", detail: "no participant key book" });
+    const parsed = IssueKeyRequest.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_key_request", detail: parsed.error.issues });
+    const { row, apiKey } = book.issue(parsed.data.label, parsed.data.max_agents ?? config.participantMaxAgents);
+    req.log.info({ key_id: row.key_id, max_agents: row.max_agents }, "participant key issued");
+    return reply.code(201).send({
+      ...keyView(row),
+      api_key: apiKey,
+      note: "Shown once. The gateway stores only its SHA-256 and cannot show it again.",
+    });
+  });
+
+  app.get("/v1/admin/keys", async (_req, reply) => {
+    const book = svc.participants;
+    if (!book) return reply.code(503).send({ error: "participant_keys_disabled", detail: "no participant key book" });
+    return { keys: book.list.map(keyView) };
+  });
+
+  app.post("/v1/admin/keys/:key_id/revoke", async (req, reply) => {
+    const book = svc.participants;
+    if (!book) return reply.code(503).send({ error: "participant_keys_disabled", detail: "no participant key book" });
+    const keyId = (req.params as { key_id?: string }).key_id ?? "";
+    const row = book.revoke(keyId);
+    if (!row) return reply.code(404).send({ error: "unknown_key", detail: `no participant key "${keyId}"` });
+    req.log.info({ key_id: row.key_id }, "participant key revoked");
+    return keyView(row);
   });
 
   // -------------------------------------------------------------- decisions
@@ -1076,7 +1152,8 @@ export async function buildServer(config: GatewayConfig): Promise<FastifyInstanc
   // Reads stay public -- §6.3 depends on a stranger being able to check a decision. The
   // two write paths do not: this process holds OWNER_SECRET and would otherwise sign as
   // the owner for anyone who found the URL. See ./writeAuth.ts.
-  registerWriteAuth(app, config.writeKey);
+  const participants = new ParticipantKeyBook(config.participantKeysPath);
+  registerWriteAuth(app, config.writeKey, participants);
 
   const registry = Registry.load(config.registryPath, config.servicesPath, config.contractId);
   // Pilot enrollments (./enroll.ts) join the registry before any route can see it.
@@ -1163,7 +1240,7 @@ export async function buildServer(config: GatewayConfig): Promise<FastifyInstanc
     app.log.info({ fee_payer: workerConfig.worker.publicKey() }, "settlement worker enabled");
   }
 
-  registerRoutes(app, { config, registry, chain, store, worker, enrollment });
+  registerRoutes(app, { config, registry, chain, store, worker, enrollment, participants });
   app.addHook("onClose", async () => {
     workerStop.abort();
     await store.close();

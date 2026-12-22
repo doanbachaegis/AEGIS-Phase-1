@@ -534,8 +534,26 @@ variables plus these changes:
 | `AGENT_SECRETS` | remove. Phase 2 holds no agent key (`agent_keys_held: false`) |
 | `ENROLLED_AGENTS_PATH` | `/data/enrolled-agents.json`, on a volume mounted at `/data` |
 | `RAILWAY_RUN_UID` | `0`, because Railway volumes are root-owned and the image runs as `node` |
+| `PARTICIPANT_KEYS_PATH` | `/data/participant-keys.json`, on the same volume. Digests only, never keys |
+| `PARTICIPANT_MAX_AGENTS` | optional; default agents per new participant key (3) |
 
-Without the volume, pilot enrollments are lost on redeploy. A pilot agent can
+Pilot participants each get their own API key; `AEGIS_WRITE_KEY` stays with the
+operator and is never handed out. Issue, list and revoke from a machine with the
+operator key in `.env`:
+
+```sh
+pnpm exec tsx scripts/p2-participant-keys.ts --issue "Name, Company" [--max-agents 3]
+pnpm exec tsx scripts/p2-participant-keys.ts --list
+pnpm exec tsx scripts/p2-participant-keys.ts --revoke <key_id>
+```
+
+`--issue` writes the key to `.data/participant-keys/<key_id>.txt` (mode 600,
+gitignored) and does not print it. Send it privately, then delete the file. A lost
+key cannot be recovered: revoke it and issue another. Revoking a key blocks it at
+the gateway; the agents it enrolled keep their on-chain policy, so revoke those on
+chain too (`revoke_agent`) when the point is to stop spending, not only access.
+
+Without the volume, pilot enrollments and participant keys are lost on redeploy. A pilot agent can
 re-enroll with the same id and key and gets its binding back (the on-chain
 policy is re-adopted), but its enrollment time and decision count restart.
 
