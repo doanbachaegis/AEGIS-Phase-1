@@ -93,17 +93,19 @@ export function HomePage() {
           <li>
             <code className="font-mono">memo_hash()</code> <SourceTag source="chain" />
             <div className="text-slate-500">
-              computed by the contract, not recomputed here — it is what a settle transaction's
-              MEMO_HASH is checked against.
+              computed by the contract, not recomputed here — it is what the{" "}
+              <code className="font-mono">settled_event</code> of the settle transaction is
+              checked against.
             </div>
           </li>
           <li>
             settlement transaction <SourceTag source="ledger" />
             <div className="text-slate-500">
               the contract never records WHICH transaction paid, so the console searches the
-              public ledger through Horizon for a transaction carrying the{" "}
-              <code className="font-mono">memo_hash()</code> above. Derived from public data,
-              not asserted by AEGIS — and reproducible without this console.
+              public ledger through Horizon for the{" "}
+              <code className="font-mono">settle()</code> call that names the decision, then
+              reads the memo commitment back from the contract's event. Derived from public
+              data, not asserted by AEGIS — and reproducible without this console.
             </div>
           </li>
           <li>

@@ -23,6 +23,7 @@ const DECISION: ChainDecision = {
   ledgerSeq: 4_493_376,
   resolved: false,
   settled: false,
+  destination: null,
 };
 
 const POLICY: CurrentPolicy = {

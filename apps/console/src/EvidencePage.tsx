@@ -4,6 +4,7 @@ import { Verdict } from "@aegis/bindings";
 import {
   ChainTransportError,
   fetchEvidence,
+  fetchSettledEvent,
   normalizeRef,
   stellarExpert,
 } from "./chain.js";
@@ -11,7 +12,7 @@ import type { ChainDecision, CurrentPolicy, CurrentWindow, Evidence } from "./ch
 import { fetchIntentDisplay } from "./aegisApi.js";
 import type { AegisApiLookup } from "./aegisApi.js";
 import { findSettlement } from "./horizon.js";
-import type { SettlementScan } from "./horizon.js";
+import type { SettlementMatch, SettlementScan } from "./horizon.js";
 import { env } from "./env.js";
 import {
   AGENT_STATUS_LABEL,
@@ -65,14 +66,16 @@ export function EvidencePage({
     retry: false,
   });
 
-  // Keyed on `memo_hash()`, so the search cannot start before the value it searches FOR
-  // has been read from the contract. A separate query on purpose: the settlement link is
-  // supporting detail, and a slow or unreachable Horizon must never delay a verdict.
-  const memoHash = evidence.data?.memoHash ?? null;
+  // Keyed on the decision itself, so the search cannot start before the decision id and
+  // its bound destination have been read from the contract. A separate query on purpose:
+  // the settlement link is supporting detail, and a slow or unreachable Horizon must never
+  // delay a verdict.
+  const target =
+    found === null ? null : { decisionId: found.decisionId, destination: found.destination };
   const settlement = useQuery({
-    queryKey: ["settlement", memoHash],
-    enabled: memoHash !== null,
-    queryFn: () => findSettlement(memoHash!),
+    queryKey: ["settlement", target?.decisionId, target?.destination],
+    enabled: target !== null,
+    queryFn: () => findSettlement(target!),
     // A settlement is written once and never rewritten, but an UNSETTLED decision can
     // acquire one at any moment — so this is fresh enough to re-check on a manual refresh
     // and cheap enough not to poll.
@@ -487,8 +490,11 @@ function MoneyCard({ decision }: { decision: ChainDecision }) {
 /**
  * `Decision.settled` is the authoritative flag and it comes from the contract. This card
  * adds the thing the contract deliberately does NOT store — WHICH Stellar transaction
- * paid — and it gets there by SEARCHING the public ledger for the contract's own
- * `memo_hash()` rather than by asking the AEGIS database to name its own receipt.
+ * paid — and it gets there by SEARCHING the public ledger for the `settle()` call that
+ * names this decision, rather than by asking the AEGIS database to name its own receipt.
+ * For each transaction found, the contract's own `settled_event` is then read back and
+ * its `memo_hash` compared with `memo_hash()`: that is the memo trace, carried by the
+ * event because a Soroban invocation cannot carry a memo (DECISIONS.md #12).
  *
  * The consequence to keep intact while editing: a scan that finds nothing must never
  * contradict `settled`. It is a statement about the search, not about the decision.
@@ -513,16 +519,34 @@ function SettlementCard({
   return (
     <Card
       title="Settlement"
-      subtitle="The contract records THAT a decision was settled. It never records WHICH Stellar transaction did it — that binding is carried by the transaction's MEMO_HASH, so the transaction below was found by searching for that memo on the public ledger, not by being told."
+      subtitle="The contract records THAT a decision was settled. It never records WHICH Stellar transaction did it. The transaction below was found by searching the public ledger for the settle() call that names this decision, and its memo commitment was read back from the event the contract published, not taken from AEGIS."
     >
       <dl>
         <Field label="settled" source="chain">
           <span className="font-mono">{String(decision.settled)}</span>
           <span className="ml-2 text-slate-600">
             {decision.settled
-              ? "— mark_settled() has run; this decision cannot be settled a second time"
+              ? "— settle() has paid this decision; the contract refuses a second settle (AlreadySettled)"
               : "— no settlement recorded against this decision yet"}
           </span>
+        </Field>
+        <Field label="destination" source="chain">
+          {decision.destination === null ? (
+            <span className="text-slate-600">
+              none bound — the contract refuses to settle this decision (DestinationMismatch)
+            </span>
+          ) : (
+            <>
+              <ExtLink href={stellarExpert.account(decision.destination)}>
+                <span className="font-mono break-all">{decision.destination}</span>
+              </ExtLink>
+              <div className="mt-1 text-xs text-slate-500">
+                Bound from <code className="font-mono">get_service("{decision.serviceId}")</code>{" "}
+                when the decision was made, and frozen with it. settle() pays this account and no
+                other: a call naming any other account is refused on-chain.
+              </div>
+            </>
+          )}
         </Field>
         <Field label="memo_hash()" source="chain">
           {evidence.memoHash === null ? (
@@ -534,8 +558,9 @@ function SettlementCard({
               <Hex value={evidence.memoHash} />
               <div className="mt-1 text-xs text-slate-500">
                 sha256(intent_hash ‖ policy_version_be ‖ decision_id), computed{" "}
-                <strong>by the contract</strong>. The settle transaction must carry exactly this
-                value as its MEMO_HASH — which is what makes the search below possible.
+                <strong>by the contract</strong>. settle() publishes this value in its{" "}
+                <code className="font-mono">settled_event</code>, which is checked against it
+                below.
               </div>
             </>
           )}
@@ -550,8 +575,8 @@ function SettlementCard({
         */}
         <Field label="settlement transaction" source="ledger">
           <SettlementSearch
-            memoHash={evidence.memoHash}
             settled={decision.settled}
+            memoHash={evidence.memoHash}
             scan={scan}
             scanning={scanning}
           />
@@ -566,19 +591,18 @@ function SettlementCard({
               {scanFoundHashes.size === 0 ? (
                 <>
                   The AEGIS database names this transaction. Nothing above corroborates it yet —
-                  check its MEMO_HASH against <code className="font-mono">memo_hash()</code>{" "}
-                  yourself before relying on it.
+                  check that it calls <code className="font-mono">settle()</code> with this
+                  decision id yourself before relying on it.
                 </>
               ) : scanFoundHashes.has(apiTxHash) ? (
                 <>
                   ✓ Agrees with the ledger search above. The two were established
-                  independently: one is what AEGIS says, the other is what the memo proves.
+                  independently: one is what AEGIS says, the other is what the ledger shows.
                 </>
               ) : (
                 <span className="text-rose-800">
-                  ⚠ This does NOT match the transaction carrying{" "}
-                  <code className="font-mono">memo_hash()</code>. The ledger is the authority
-                  here, not the database.
+                  ⚠ This does NOT match the settle() transaction found on the ledger for this
+                  decision. The ledger is the authority here, not the database.
                 </span>
               )}
             </div>
@@ -589,19 +613,11 @@ function SettlementCard({
       {matches.length > 1 && (
         <div className="mt-4">
           <Callout level="warn">
-            <strong>{matches.length} transactions</strong> carry this decision's memo. A decision
-            can be settled once. Every one of them is listed above rather than the page picking a
-            winner — the discrepancy is the finding.
+            <strong>{matches.length} transactions</strong> settle this decision. The contract
+            refuses a second settle, so this should be impossible. Every one of them is listed
+            above rather than the page picking a winner — the discrepancy is the finding.
           </Callout>
         </div>
-      )}
-
-      {decision.settled && evidence.memoHash !== null && (
-        <p className="mt-4 text-xs text-slate-500">
-          ⚠️ Phase 1 trusts the executor key. The memo commitment makes a mismatched settlement{" "}
-          <em>detectable</em>, not impossible — see <code className="font-mono">DECISIONS.md</code>{" "}
-          #6.
-        </p>
       )}
     </Card>
   );
@@ -611,7 +627,7 @@ function SettlementCard({
 function ScanScope({ scanned }: { scanned: readonly string[] }) {
   return (
     <div className="mt-1 text-xs text-slate-500">
-      Searched the recent history of{" "}
+      Searched the recent operations of{" "}
       {scanned.map((a, i) => (
         <span key={a}>
           {i > 0 && ", "}
@@ -633,29 +649,20 @@ function ScanScope({ scanned }: { scanned: readonly string[] }) {
  * search" are four distinct things to tell a reviewer, and only one of them is evidence.
  */
 function SettlementSearch({
-  memoHash,
   settled,
+  memoHash,
   scan,
   scanning,
 }: {
-  memoHash: string | null;
   settled: boolean;
+  memoHash: string | null;
   scan: SettlementScan | undefined;
   scanning: boolean;
 }) {
-  if (memoHash === null) {
-    return (
-      <span className="text-slate-600">
-        no search is possible — <code className="font-mono">memo_hash()</code> could not be read,
-        and it is the value the search looks for.
-      </span>
-    );
-  }
-
   if (scan === undefined || scanning) {
     return (
       <span className="text-slate-600">
-        searching the public ledger for a transaction carrying this memo…
+        searching the public ledger for the settle() call that names this decision…
       </span>
     );
   }
@@ -663,9 +670,9 @@ function SettlementSearch({
   if (scan.status === "unconfigured") {
     return (
       <span className="text-slate-600">
-        not searched — no settlement accounts are configured for this deployment
-        (<code className="font-mono">VITE_SETTLEMENT_ACCOUNTS</code>). The on-chain evidence
-        above is complete without it: <code className="font-mono">settled</code> and{" "}
+        not searched — the decision carries no destination and no settlement accounts are
+        configured (<code className="font-mono">VITE_SETTLEMENT_ACCOUNTS</code>). The on-chain
+        evidence above is complete without it: <code className="font-mono">settled</code> and{" "}
         <code className="font-mono">memo_hash()</code> both come from the contract.
       </span>
     );
@@ -686,8 +693,8 @@ function SettlementSearch({
       <>
         <span className={settled ? "text-amber-800" : "text-slate-600"}>
           {settled
-            ? "the contract says this decision is settled, but no transaction carrying its memo was found in the range searched."
-            : "no transaction carrying this memo was found — consistent with settled = false above."}
+            ? "the contract says this decision is settled, but no settle() call for it was found in the range searched."
+            : "no successful settle() call for this decision was found — consistent with settled = false above."}
         </span>
         <ScanScope scanned={scan.scanned} />
         {!scan.exhaustive && (
@@ -704,33 +711,129 @@ function SettlementSearch({
     <>
       <ul className="space-y-3">
         {scan.matches.map((m) => (
-          <li key={m.hash}>
-            <ExtLink href={stellarExpert.tx(m.hash)}>
-              <span className="font-mono break-all">{m.hash}</span>
-            </ExtLink>
-            {m.payment !== null && (
-              <div className="mt-1 text-xs text-slate-600">
-                paid <span className="font-mono">{m.payment.amount}</span>{" "}
-                <span className="font-mono">{m.payment.assetCode}</span> to{" "}
-                <ExtLink href={stellarExpert.account(m.payment.to)}>
-                  <span className="font-mono">
-                    {m.payment.to.slice(0, 6)}…{m.payment.to.slice(-6)}
-                  </span>
-                </ExtLink>{" "}
-                in ledger <span className="font-mono">{m.ledger}</span> at {m.createdAt}
-              </div>
-            )}
-          </li>
+          <SettlementMatchItem key={m.hash} match={m} memoHash={memoHash} />
         ))}
       </ul>
       <div className="mt-2 text-xs text-slate-500">
-        Found by matching the transaction's MEMO_HASH against the{" "}
-        <code className="font-mono">memo_hash()</code> the contract returned above — so this link
-        is <strong>derived from public data</strong>, not asserted by AEGIS. Check it the same
-        way: open the transaction and compare its memo.
+        Found by decoding each transaction's contract call and matching{" "}
+        <code className="font-mono">settle(decision_id, …)</code> on{" "}
+        <code className="font-mono">{env.contractId.slice(0, 6)}…</code> against this decision —
+        so this link is <strong>derived from public data</strong>, not asserted by AEGIS. Check it
+        the same way: open the transaction and read its call arguments and its event, or run{" "}
+        <code className="font-mono">aegis-verify-settlement</code> on the hash.
       </div>
       <ScanScope scanned={scan.scanned} />
     </>
+  );
+}
+
+/**
+ * One settle transaction: the money Horizon saw move, then the memo commitment read back
+ * from the contract's `settled_event`. The event read is its own query so a slow RPC
+ * never hides a transaction the ledger search already found.
+ */
+function SettlementMatchItem({
+  match,
+  memoHash,
+}: {
+  match: SettlementMatch;
+  memoHash: string | null;
+}) {
+  const event = useQuery({
+    queryKey: ["settled-event", match.hash],
+    queryFn: () => fetchSettledEvent(match.hash),
+    // A transaction's events never change; only the RPC's retention window can end.
+    staleTime: Infinity,
+    retry: false,
+  });
+
+  return (
+    <li>
+      <ExtLink href={stellarExpert.tx(match.hash)}>
+        <span className="font-mono break-all">{match.hash}</span>
+      </ExtLink>
+      {match.payment !== null ? (
+        <div className="mt-1 text-xs text-slate-600">
+          paid <span className="font-mono">{match.payment.amount}</span>{" "}
+          <span className="font-mono">{match.payment.assetCode}</span> from{" "}
+          <ExtLink href={stellarExpert.account(match.payment.from)}>
+            <span className="font-mono">
+              {match.payment.from.slice(0, 6)}…{match.payment.from.slice(-6)}
+            </span>
+          </ExtLink>{" "}
+          to{" "}
+          <ExtLink href={stellarExpert.account(match.payment.to)}>
+            <span className="font-mono">
+              {match.payment.to.slice(0, 6)}…{match.payment.to.slice(-6)}
+            </span>
+          </ExtLink>{" "}
+          at {match.createdAt}
+        </div>
+      ) : (
+        <div className="mt-1 text-xs text-amber-800">
+          Horizon did not report exactly one transfer for this call; open the transaction to
+          inspect it.
+        </div>
+      )}
+      <div className="mt-1 text-xs">
+        <SettledEventLine read={event.data} pending={event.isPending} memoHash={memoHash} />
+      </div>
+    </li>
+  );
+}
+
+function SettledEventLine({
+  read,
+  pending,
+  memoHash,
+}: {
+  read: Awaited<ReturnType<typeof fetchSettledEvent>> | undefined;
+  pending: boolean;
+  memoHash: string | null;
+}) {
+  if (pending || read === undefined) {
+    return <span className="text-slate-500">reading the settled_event from Soroban RPC…</span>;
+  }
+  if (read.status === "expired") {
+    return (
+      <span className="text-slate-500">
+        settled_event: no longer served by {env.rpcUrl} (RPC keeps transactions for a few days).
+        The commitment is still <code className="font-mono">memo_hash()</code> above.
+      </span>
+    );
+  }
+  if (read.status === "unavailable") {
+    return (
+      <span className="text-slate-500">
+        settled_event: Soroban RPC could not be reached ({read.message}).
+      </span>
+    );
+  }
+  if (read.status === "absent") {
+    return (
+      <span className="text-rose-800">
+        ⚠ settled_event: the transaction carries no settled_event from this contract.
+      </span>
+    );
+  }
+  if (memoHash === null) {
+    return (
+      <span className="text-slate-600">
+        settled_event memo_hash <code className="font-mono break-all">{read.memoHash}</code>{" "}
+        (memo_hash() above could not be read to compare)
+      </span>
+    );
+  }
+  return read.memoHash === memoHash ? (
+    <span className="text-emerald-800">
+      ✓ settled_event memo_hash <code className="font-mono break-all">{read.memoHash}</code>{" "}
+      equals memo_hash() above: this payment commits to this decision.
+    </span>
+  ) : (
+    <span className="text-rose-800">
+      ⚠ settled_event memo_hash <code className="font-mono break-all">{read.memoHash}</code>{" "}
+      does NOT equal memo_hash() above.
+    </span>
   );
 }
 
@@ -867,6 +970,9 @@ function ReproduceCard({ decision }: { decision: ChainDecision }) {
     `stellar contract invoke --id ${env.contractId} \\`,
     `  --network testnet --source-account <any funded G...> --send=no \\`,
     `  -- memo_hash --decision_id ${decision.decisionId}`,
+    ``,
+    `# with the settlement transaction hash from the Settlement card:`,
+    `aegis-verify-settlement --tx <settle tx hash> --contract ${env.contractId}`,
   ].join("\n");
 
   return (
