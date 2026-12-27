@@ -26,12 +26,21 @@ The contract records **that** a decision settled. It never records **which** Ste
 transaction did it, so there is no `settlement_tx_hash` to read from the chain.
 
 The obvious fix — have the AEGIS API name the transaction — would ask a reviewer to trust
-the party under review to name its own receipt. So the console does not ask. `memo_hash()`
-is computed **by the contract** over `intent_hash ‖ policy_version ‖ decision_id`, and the
-settle transaction has to carry exactly those 32 bytes as its `MEMO_HASH`. `src/horizon.ts`
-therefore **searches** the published settlement accounts for a transaction carrying that
-memo — the same replay scan `tools/verifier` runs for check X3 — and the link the page
+the party under review to name its own receipt. So the console does not ask. In Phase 2
+the contract pays (DECISIONS.md #11): a settlement is one successful
+`settle(decision_id, destination)` call, and Horizon reports the call's arguments.
+`src/horizon.ts` therefore **searches** the operations of the decision's bound
+destination (read from the contract) for the `settle()` call on this contract that names
+this decision. A Soroban invocation cannot carry a memo (DECISIONS.md #12), so the memo
+commitment travels in the contract's `settled_event`: `src/chain.ts` reads that event
+back over Soroban RPC and the page checks its `memo_hash` against the contract's
+`memo_hash()`, computed **by the contract** over `intent_hash ‖ policy_version ‖
+decision_id`. These are the checks `aegis-verify-settlement` runs, and the link the page
 renders is a **consequence of public data** rather than a claim.
+
+Soroban RPC serves a transaction for a few days only. After that the event line says so,
+and the commitment still rests on `memo_hash()`, the settle call's arguments and the
+transfer Horizon recorded.
 
 That keeps the §6.3 property intact. Horizon is Stellar infrastructure, not an AEGIS
 service; a reviewer can issue the same requests from a browser tab. It is a **third**
@@ -43,14 +52,13 @@ Two consequences that must survive any edit to that file:
 - **A miss never contradicts `settled`.** `Decision.settled` is the contract's answer.
   A scan that finds nothing is a statement about the *search*, and the page reports the
   accounts it walked and whether it reached the end of their history.
-- **Two matches are not an error to resolve.** A decision settles once. If the memo
-  appears on two transactions the page lists both, because the discrepancy *is* the
-  finding.
+- **Two matches are not an error to resolve.** A decision settles once and the contract
+  refuses a second settle. If two transactions settle the same decision the page lists
+  both, because the discrepancy *is* the finding.
 
-Configure it with `VITE_SETTLEMENT_ACCOUNTS` (the executor and payee from
-`services.json`) and optionally `VITE_HORIZON_URL`. Leave the accounts unset and the
-settlement card says the search was not configured — it never reports a decision as
-unsettled on that basis.
+No configuration is needed: the destination comes from the decision itself.
+`VITE_SETTLEMENT_ACCOUNTS` adds accounts to search (for example the treasury), and
+`VITE_HORIZON_URL` overrides the Horizon endpoint.
 
 ## No signer, by design
 

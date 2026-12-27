@@ -17,12 +17,11 @@ import type { ChainDecision } from "../src/chain.js";
 import type { HorizonOperation, HorizonTransaction } from "../src/horizon.js";
 
 export const PASSPHRASE = "Test SDF Network ; September 2015";
-// Read from the published registry rather than pinning a literal. A test asserts
-// that the fixture and the real services.json agree, so a redeploy would
-// otherwise turn this suite red for a reason that has nothing to do with the
-// verifier.
+// The Phase 1 receipts and decisions these fixtures describe live on the Phase 1
+// contract, so read it from the Phase 1 registry they were issued under. The
+// repository's services.json now names the Phase 2 contract.
 export const CONTRACT_ID: string = JSON.parse(
-  readFileSync(new URL("../../../services.json", import.meta.url), "utf8"),
+  readFileSync(new URL("./fixtures/services.phase1.json", import.meta.url), "utf8"),
 ).network.contract_id;
 export const DECISION_ID = "2fecca8477b306042f3206daffd12e1c40c8b33c0d75f811a647ff98b8bf761e";
 export const INTENT_HASH = "c51c74d5c445350d848e85fe3bb9cb1949fb73675893a09e654126bfb93b7a10";

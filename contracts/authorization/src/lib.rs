@@ -14,7 +14,7 @@ mod test;
 pub use error::Error;
 pub use types::*;
 
-use soroban_sdk::{contract, contractimpl, Address, Bytes, BytesN, Env, String};
+use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, String};
 
 /// TTL for persistent entries. A decision must stay readable for the whole lifetime of
 /// the evidence — if the entry is archived, the "readable from the contract ID alone"
@@ -73,6 +73,37 @@ impl AuthorizationContract {
         Ok(())
     }
 
+    /// Bind `service_id` to the one account a settlement for it may pay (Phase 2, D1).
+    ///
+    /// Contract-wide rather than per policy: the destination is a property of the service,
+    /// not of the agent spending on it. Rebinding is allowed and takes effect for decisions
+    /// made (or re-judged by `resolve()`) after it; a decision already bound keeps the
+    /// account it was approved for.
+    pub fn set_service(env: Env, service_id: String, destination: Address) -> Result<(), Error> {
+        Self::extend_instance(&env);
+        Self::require_owner(&env)?;
+        let key = DataKey::Service(service_id.clone());
+        env.storage().persistent().set(&key, &destination);
+        Self::extend(&env, &key);
+        ServiceBoundEvent {
+            service_id,
+            destination,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The account `settle()` pays from. It must have granted this contract a SAC allowance
+    /// (`approve(treasury, contract, amount, expiration_ledger)`) on the policy asset; the
+    /// allowance is the ceiling on what the contract can ever move, and the treasury key is
+    /// never needed at settlement time.
+    pub fn set_treasury(env: Env, treasury: Address) -> Result<(), Error> {
+        Self::extend_instance(&env);
+        Self::require_owner(&env)?;
+        env.storage().instance().set(&DataKey::Treasury, &treasury);
+        Ok(())
+    }
+
     // ---------- main path ----------
 
     /// Evaluate an intent against the active policy version and STORE the decision on-chain.
@@ -126,6 +157,7 @@ impl AuthorizationContract {
         }
 
         let decision_id = Self::derive_decision_id(&env, &intent_hash, policy.version);
+        let destination = Self::service_destination(&env, &service_id);
         let decision = Decision {
             decision_id: decision_id.clone(),
             intent_hash: intent_hash.clone(),
@@ -142,6 +174,7 @@ impl AuthorizationContract {
             // that produced this decision stays on the chain even after an approval.
             original_reason_code: reason,
             ledger_seq: env.ledger().sequence(),
+            destination,
             resolved: false,
             settled: false,
         };
@@ -188,6 +221,9 @@ impl AuthorizationContract {
             // (SOW §5.2 scenario 6: "revocation takes effect immediately").
             let (verdict, reason) =
                 Self::evaluate(&env, &policy, &d.service_id, &d.asset, d.amount);
+            // The owner approves against today's binding, the same way the re-judgement
+            // runs against today's policy: a rebind in between is honoured, not bypassed.
+            d.destination = Self::service_destination(&env, &d.service_id);
 
             if verdict == Verdict::Rejected {
                 // The current policy refuses it — record the refusal with the reason
@@ -228,16 +264,28 @@ impl AuthorizationContract {
         Ok(d)
     }
 
-    /// Called by the executor right before submitting. Guards against double-settle.
+    /// Pay an Approved decision, from the treasury to the decision's bound destination,
+    /// and mark it settled, in ONE invocation (Phase 2, D1).
     ///
-    /// `caller` must be the owner or the configured operator, and must sign.
-    pub fn mark_settled(
+    /// The money moves through the SAC allowance the treasury granted this contract, so
+    /// the account that submits this call holds no spending power at all: it cannot pick
+    /// the amount, the asset or the payee, and it cannot pay the same decision twice.
+    /// That is why the call is permissionless. A settlement worker, the owner or a stranger
+    /// can trigger it, and every one of them gets exactly the payment the policy approved.
+    ///
+    /// `destination` is not an input to the payment. It is the caller's statement of where
+    /// it believes the money goes, and the call is refused with `DestinationMismatch`
+    /// unless it equals the bound account. A compromised worker that tries to redirect a
+    /// settlement therefore leaves a failed invocation on the ledger instead of a payment.
+    ///
+    /// Settling and paying are atomic: if the transfer traps (allowance too low, treasury
+    /// short of funds, missing trustline) the `settled` flag is rolled back with it.
+    pub fn settle(
         env: Env,
-        caller: Address,
         decision_id: BytesN<32>,
+        destination: Address,
     ) -> Result<Decision, Error> {
         Self::extend_instance(&env);
-        Self::require_caller(&env, &caller)?;
         let mut d = Self::get_decision(env.clone(), decision_id)?;
         if d.verdict != Verdict::Approved {
             return Err(Error::NotApproved);
@@ -245,14 +293,39 @@ impl AuthorizationContract {
         if d.settled {
             return Err(Error::AlreadySettled);
         }
-        // C-3: an approval granted BEFORE the owner revoked the agent must not still be
-        // settleable afterwards — SOW §5.2 scenario 6 promises revocation takes effect
-        // immediately, and settlement is the last on-chain gate before the money moves.
+        // C-3 carried over: an approval granted before a revocation is not payable after it.
         if Self::policy_of(&env, &d.agent)?.status == AgentStatus::Revoked {
             return Err(Error::AgentRevoked);
         }
+        match &d.destination {
+            Some(bound) if bound == &destination => {}
+            _ => return Err(Error::DestinationMismatch),
+        }
+        let treasury: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Treasury)
+            .ok_or(Error::TreasuryNotSet)?;
+
         d.settled = true;
         Self::put_decision(&env, &d);
+
+        token::Client::new(&env, &d.asset).transfer_from(
+            &env.current_contract_address(),
+            &treasury,
+            &destination,
+            &d.amount,
+        );
+
+        SettledEvent {
+            agent: d.agent.clone(),
+            decision_id: d.decision_id.clone(),
+            destination,
+            asset: d.asset.clone(),
+            amount: d.amount,
+            memo_hash: Self::compute_memo_hash(&env, &d),
+        }
+        .publish(&env);
         Ok(d)
     }
 
@@ -303,14 +376,38 @@ impl AuthorizationContract {
     pub fn memo_hash(env: Env, decision_id: BytesN<32>) -> Result<BytesN<32>, Error> {
         Self::extend_instance(&env);
         let d = Self::get_decision(env.clone(), decision_id)?;
-        let mut pre = Bytes::new(&env);
-        pre.append(&Bytes::from_slice(&env, &d.intent_hash.to_array()));
-        pre.append(&Bytes::from_slice(&env, &d.policy_version.to_be_bytes()));
-        pre.append(&Bytes::from_slice(&env, &d.decision_id.to_array()));
-        Ok(env.crypto().sha256(&pre).into())
+        Ok(Self::compute_memo_hash(&env, &d))
+    }
+
+    /// The destination bound to `service_id`, or `None` if the owner never bound one.
+    pub fn get_service(env: Env, service_id: String) -> Option<Address> {
+        Self::extend_instance(&env);
+        Self::service_destination(&env, &service_id)
+    }
+
+    pub fn get_treasury(env: Env) -> Option<Address> {
+        Self::extend_instance(&env);
+        env.storage().instance().get(&DataKey::Treasury)
     }
 
     // ---------- internals ----------
+
+    fn compute_memo_hash(env: &Env, d: &Decision) -> BytesN<32> {
+        let mut pre = Bytes::new(env);
+        pre.append(&Bytes::from_slice(env, &d.intent_hash.to_array()));
+        pre.append(&Bytes::from_slice(env, &d.policy_version.to_be_bytes()));
+        pre.append(&Bytes::from_slice(env, &d.decision_id.to_array()));
+        env.crypto().sha256(&pre).into()
+    }
+
+    fn service_destination(env: &Env, service_id: &String) -> Option<Address> {
+        let key = DataKey::Service(service_id.clone());
+        let dest = env.storage().persistent().get::<_, Address>(&key);
+        if dest.is_some() {
+            Self::extend(env, &key);
+        }
+        dest
+    }
 
     fn evaluate(
         env: &Env,
@@ -324,6 +421,13 @@ impl AuthorizationContract {
         }
         if !policy.allowed_services.contains(service_id) {
             return (Verdict::Rejected, ReasonCode::ServiceNotAllowed);
+        }
+        if !env
+            .storage()
+            .persistent()
+            .has(&DataKey::Service(service_id.clone()))
+        {
+            return (Verdict::Rejected, ReasonCode::DestinationNotBound);
         }
         if asset != &policy.allowed_asset {
             return (Verdict::Rejected, ReasonCode::AssetMismatch);

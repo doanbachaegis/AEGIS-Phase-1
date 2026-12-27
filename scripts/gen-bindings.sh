@@ -58,6 +58,10 @@ pkg.name = "@aegis/bindings";
 pkg.private = true;
 pkg.version = "0.1.0";
 delete pkg.devDependencies?.typescript;
+// Testnet runs protocol 30 (2026-12). SDK 16.3 cannot decode its ledger headers
+// ("unknown StellarValueType member for value 3"), so pin the generated package to
+// the LTS-16 release that can (16.4.1), whatever the CLI template defaults to.
+pkg.dependencies = { ...pkg.dependencies, "@stellar/stellar-sdk": "^16.4.1" };
 pkg.scripts = { ...pkg.scripts, typecheck: "tsc --noEmit", test: "vitest run --passWithNoTests" };
 writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
 

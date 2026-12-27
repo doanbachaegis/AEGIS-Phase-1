@@ -24,7 +24,7 @@ const SOURCE: Record<FieldSource, { label: string; title: string; className: str
   ledger: {
     label: "derived from ledger",
     title:
-      "Found on the public Stellar ledger through Horizon, by searching for the memo the contract itself commits to. Not supplied by AEGIS, and reproducible by anyone.",
+      "Found on the public Stellar ledger through Horizon, by searching for the contract call that names the decision. Not supplied by AEGIS, and reproducible by anyone.",
     className: "bg-sky-100 text-sky-800",
   },
   api: {

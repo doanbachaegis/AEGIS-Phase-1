@@ -41,6 +41,8 @@ export interface ServiceRegistry {
   path: string;
   /** The published executor account, if the registry names one. */
   executor?: string;
+  /** Phase 2: the treasury settle() pays from, if the registry names one. */
+  treasury?: string;
   /** The contract the registry says these services belong to, if it names one. */
   contractId?: string;
   /** service_id -> destination account. */
@@ -105,6 +107,11 @@ export function parseRegistry(input: unknown, path: string): ServiceRegistry {
         break;
       }
     }
+  }
+
+  const settlement = input["settlement"];
+  if (isRecord(settlement) && settlement["treasury"] !== undefined) {
+    registry.treasury = account(settlement["treasury"], "settlement.treasury");
   }
 
   // The registry may also pin the contract these services belong to. When it

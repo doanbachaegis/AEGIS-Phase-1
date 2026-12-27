@@ -73,6 +73,10 @@ const MAPPING: Record<string, { status: number; error: string; alert: boolean }>
   NotApproved: { status: 409, error: "not_approved", alert: false },
   InvalidAmount: { status: 400, error: "invalid_amount", alert: false },
   AgentRevoked: { status: 409, error: "agent_revoked", alert: false },
+  // Phase 2. The gateway never calls settle(), but a caller that simulates through it
+  // should still get a mapped answer rather than `unmapped_contract_error`.
+  DestinationMismatch: { status: 409, error: "destination_mismatch", alert: false },
+  TreasuryNotSet: { status: 500, error: "treasury_not_set", alert: true },
 };
 
 export function httpForContractFailure(failure: ContractFailure): HttpMapping {

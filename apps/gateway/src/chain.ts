@@ -1,18 +1,24 @@
 import { Buffer } from "node:buffer";
 import {
+  Address,
   Client,
   Errors,
   Keypair,
+  Operation,
   ReasonCode,
+  TransactionBuilder,
   Verdict,
   contract,
   rpc,
+  scValToNative,
+  xdr,
   type Decision,
 } from "@aegis/bindings";
 import { toHex } from "@aegis/canonical";
 import type { AgentSigner } from "./agentSigner.js";
 import { asContractFailure, type ContractFailure } from "./contractErrors.js";
 import { KeyedMutex } from "./mutex.js";
+import { readAllowance, type AllowanceState } from "./expiry.js";
 
 /**
  * Everything that touches Soroban RPC.
@@ -44,9 +50,46 @@ export interface ChainDecision {
   originalReasonCode: ReasonCode;
   resolvedPolicyVersion: number | undefined;
   ledgerSeq: number;
+  /** The account `settle()` will pay, bound on chain. `undefined` only on a Rejected decision. */
+  destination: string | undefined;
   resolved: boolean;
   settled: boolean;
 }
+
+/** One entry of the transaction's `auth` vector, as `prepareAuthorize` hands it out. */
+export interface PreparedAuthEntry {
+  /** base64 `SorobanAuthorizationEntry` */
+  xdr: string;
+  /** The address that must sign it, or `null` for the source-account entry nobody signs. */
+  address: string | null;
+}
+
+export type PreparedAuthorize =
+  /** The intent was decided before: the contract answered from storage, nothing to sign. */
+  | { kind: "decided"; decision: ChainDecision }
+  | {
+      kind: "needs_signature";
+      /** What the contract WILL record, from the simulation. Not on chain yet. */
+      preview: ChainDecision;
+      authEntries: PreparedAuthEntry[];
+      latestLedger: number;
+      /** Suggested `validUntilLedgerSeq` for the agent's signature. */
+      validUntilLedger: number;
+    };
+
+/** A signed submission the gateway refuses before it reaches the network. */
+export class SubmissionRejectedError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "SubmissionRejectedError";
+  }
+}
+
+/** Ledgers an agent signature stays valid for by default: ~5 minutes at ~5s a ledger. */
+export const SIGNATURE_VALIDITY_LEDGERS = 60;
 
 export interface ChainPolicy {
   agent: string;
@@ -129,6 +172,7 @@ export function normalizeDecision(d: Decision): ChainDecision {
     originalReasonCode: d.original_reason_code,
     resolvedPolicyVersion: d.resolved_policy_version ?? undefined,
     ledgerSeq: d.ledger_seq,
+    destination: d.destination ?? undefined,
     resolved: d.resolved,
     settled: d.settled,
   };
@@ -176,6 +220,16 @@ export class AegisChain {
 
   get callerAddress(): string {
     return this.opts.caller.publicKey();
+  }
+
+  /** Whether this process holds ANY agent key. False in a Phase 2 deployment. */
+  get holdsAgentKeys(): boolean {
+    return (this.opts.agentSigner as { addresses?: string[] }).addresses?.length !== 0;
+  }
+
+  /** Whether this process holds the agent's key (the Phase 1 single-call path). */
+  canSignFor(agentAddress: string): boolean {
+    return this.opts.agentSigner.canSign(agentAddress);
   }
 
   get ownerAddress(): string | undefined {
@@ -231,6 +285,253 @@ export class AegisChain {
   }
 
   /**
+   * Phase 2, round trip 1 of 2: simulate `authorize` and hand back the auth entries.
+   *
+   * Nothing is signed or submitted. The agent signs the entry addressed to it with
+   * its OWN key (`authorizeEntry` in any Stellar SDK) and returns the vector to
+   * `submitSignedAuthorize`. The gateway never sees the agent's secret, which is
+   * what DECISIONS.md #10 said Phase 1 could not deliver.
+   */
+  async prepareAuthorize(input: AuthorizeInput): Promise<PreparedAuthorize> {
+    let tx: contract.AssembledTransaction<contract.Result<Decision>>;
+    try {
+      tx = await this.readClient().authorize(
+        {
+          caller: this.callerAddress,
+          intent_hash: Buffer.from(input.intentHash),
+          agent: input.agentAddress,
+          service_id: input.serviceId,
+          asset: input.assetSac,
+          amount: input.amount,
+        },
+        this.methodOptions,
+      );
+    } catch (e) {
+      rethrow(e);
+    }
+    useAbiErrorNames(tx);
+    assertSimulationOk(tx);
+    let preview: ChainDecision;
+    try {
+      preview = normalizeDecision(unwrap(tx.result));
+    } catch (e) {
+      rethrow(e);
+    }
+    if (tx.isReadCall) return { kind: "decided", decision: preview };
+
+    const simulation = tx.simulation as rpc.Api.SimulateTransactionSuccessResponse;
+    const entries = simulation.result?.auth ?? [];
+    const latestLedger = simulation.latestLedger;
+    return {
+      kind: "needs_signature",
+      preview,
+      authEntries: entries.map((entry) => ({
+        xdr: entry.toXDR("base64"),
+        address: credentialAddress(entry),
+      })),
+      latestLedger,
+      validUntilLedger: latestLedger + SIGNATURE_VALIDITY_LEDGERS,
+    };
+  }
+
+  /**
+   * Phase 2, round trip 2 of 2: submit `authorize` carrying the agent's own signature.
+   *
+   * The call is REBUILT from the signed invocation itself rather than from anything
+   * the gateway remembers, so `/submit` is stateless and cannot be steered into a
+   * different call than the one the agent signed: the host function IS the root
+   * invocation of the signed entry. The gateway adds only what is its own: the
+   * transaction envelope, its sequence number and its signature as `caller`.
+   *
+   * It is re-simulated with the signed entries in place, because the footprint has
+   * to cover the agent's nonce and the signature check adds to the resource cost.
+   */
+  async submitSignedAuthorize(
+    signedEntriesB64: string[],
+    expectedIntentHashHex: string,
+    hooks: SubmissionHooks = {},
+  ): Promise<SubmissionResult> {
+    const entries = signedEntriesB64.map((b64, i) => {
+      try {
+        return xdr.SorobanAuthorizationEntry.fromXDR(b64, "base64");
+      } catch {
+        throw new SubmissionRejectedError("malformed_auth_entry", `auth_entries[${i}] is not a SorobanAuthorizationEntry`);
+      }
+    });
+    const invoke = this.checkSignedAuthorize(entries, expectedIntentHashHex);
+
+    return this.mutex.run(this.callerAddress, async () => {
+      let txHash: string | undefined;
+      try {
+        const server = new rpc.Server(this.opts.rpcUrl, {
+          allowHttp: this.opts.rpcUrl.startsWith("http://"),
+        });
+        const source = await server.getAccount(this.callerAddress);
+        const built = new TransactionBuilder(source, {
+          fee: "1000000",
+          networkPassphrase: this.opts.networkPassphrase,
+        })
+          .addOperation(
+            Operation.invokeHostFunction({
+              func: xdr.HostFunction.hostFunctionTypeInvokeContract(invoke),
+              auth: entries,
+            }),
+          )
+          .setTimeout(this.opts.txTimeoutSeconds)
+          .build();
+
+        const simulation = await server.simulateTransaction(built);
+        if (rpc.Api.isSimulationError(simulation)) {
+          const failure = asContractFailure(new Error(simulation.error));
+          if (failure) throw new ContractCallError({ ...failure, raw: simulation.error });
+          if (/Error\(Auth,/.test(simulation.error)) {
+            // The agent's signature did not verify. That is the client's to fix,
+            // most often an agent account that does not exist on this network.
+            throw new SubmissionRejectedError(
+              "agent_auth_failed",
+              "the agent's authorization did not verify on chain: the agent's account must exist on this " +
+                "network (fund it) and its own key must sign the entry from /prepare, before validUntilLedger. " +
+                `Host said: ${simulation.error.split("\n")[0]}`,
+            );
+          }
+          throw new ChainUnavailableError(`simulation failed: ${simulation.error}`, simulation.error);
+        }
+        const retval = simulation.result?.retval;
+        if (retval) hooks.onVerdict?.(normalizeDecision(scValToNative(retval) as Decision));
+
+        const prepared = rpc.assembleTransaction(built, simulation).build();
+        prepared.sign(this.opts.caller);
+        const sent = await server.sendTransaction(prepared);
+        if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+          throw new ChainUnavailableError(
+            `sendTransaction answered ${sent.status}`,
+            sent.errorResult?.toXDR("base64") ?? sent.status,
+          );
+        }
+        txHash = sent.hash;
+        hooks.onSubmitted?.(sent.hash);
+
+        const final = await server.pollTransaction(sent.hash, {
+          attempts: Math.max(10, this.opts.txTimeoutSeconds),
+          sleepStrategy: () => 1_000,
+        });
+        if (final.status !== rpc.Api.GetTransactionStatus.SUCCESS) {
+          throw new ChainUnavailableError(
+            `transaction ${sent.hash} ended ${final.status}`,
+            final.status === rpc.Api.GetTransactionStatus.FAILED
+              ? final.resultXdr.toXDR("base64")
+              : final.status,
+          );
+        }
+        if (!final.returnValue) {
+          throw new ChainUnavailableError(`transaction ${sent.hash} has no return value`, "no returnValue");
+        }
+        const decision = normalizeDecision(scValToNative(final.returnValue) as Decision);
+        hooks.onFinality?.(sent.hash, final.ledger);
+        return { decision, txHash: sent.hash, ledgerSeq: final.ledger, submitted: true };
+      } catch (e) {
+        if (
+          e instanceof ContractCallError ||
+          e instanceof ChainUnavailableError ||
+          e instanceof SubmissionRejectedError
+        ) {
+          throw e;
+        }
+        const failure = asContractFailure(e);
+        if (failure) throw new ContractCallError(failure);
+        throw new ChainUnavailableError(
+          txHash
+            ? `submitted as ${txHash} but the result was not observed: ${e instanceof Error ? e.message : String(e)}`
+            : e instanceof Error
+              ? e.message
+              : String(e),
+          raw(e),
+        );
+      }
+    });
+  }
+
+  /**
+   * Refuse anything that is not exactly `authorize(<this gateway's caller>, <the
+   * expected intent hash>, ...)` on this contract, signed by every address entry.
+   * Returns the invocation to rebuild the host function from.
+   */
+  private checkSignedAuthorize(
+    entries: xdr.SorobanAuthorizationEntry[],
+    expectedIntentHashHex: string,
+  ): xdr.InvokeContractArgs {
+    const addressEntries = entries.filter(
+      (e) => e.credentials().switch() === xdr.SorobanCredentialsType.sorobanCredentialsAddress(),
+    );
+    if (addressEntries.length === 0) {
+      throw new SubmissionRejectedError("agent_signature_missing", "no address-credential auth entry: the agent has not signed");
+    }
+    let invoke: xdr.InvokeContractArgs | undefined;
+    for (const entry of entries) {
+      const fn = entry.rootInvocation().function();
+      if (fn.switch() !== xdr.SorobanAuthorizedFunctionType.sorobanAuthorizedFunctionTypeContractFn()) {
+        throw new SubmissionRejectedError("wrong_invocation", "an auth entry authorizes something other than a contract call");
+      }
+      const args = fn.contractFn();
+      const contractId = Address.fromScAddress(args.contractAddress()).toString();
+      if (contractId !== this.opts.contractId) {
+        throw new SubmissionRejectedError("wrong_contract", `auth entry is for ${contractId}, not ${this.opts.contractId}`);
+      }
+      if (args.functionName().toString() !== "authorize") {
+        throw new SubmissionRejectedError("wrong_invocation", `auth entry authorizes ${args.functionName().toString()}, not authorize`);
+      }
+      if (invoke && invoke.toXDR("base64") !== args.toXDR("base64")) {
+        throw new SubmissionRejectedError("wrong_invocation", "auth entries disagree about the call they authorize");
+      }
+      invoke = args;
+    }
+    const callArgs = invoke!.args();
+    if (callArgs.length !== 6) {
+      throw new SubmissionRejectedError("wrong_invocation", `authorize takes 6 arguments, the entry carries ${callArgs.length}`);
+    }
+    const caller = Address.fromScVal(callArgs[0]!).toString();
+    if (caller !== this.callerAddress) {
+      throw new SubmissionRejectedError("wrong_caller", `the signed call names caller ${caller}; this gateway submits as ${this.callerAddress}`);
+    }
+    const intentHash = Buffer.from(callArgs[1]!.bytes()).toString("hex");
+    if (intentHash !== expectedIntentHashHex) {
+      throw new SubmissionRejectedError("intent_hash_mismatch", `the signed call carries intent_hash ${intentHash}, not ${expectedIntentHashHex}`);
+    }
+    for (const entry of addressEntries) {
+      const sig = entry.credentials().address().signature();
+      if (sig.switch() === xdr.ScValType.scvVoid()) {
+        throw new SubmissionRejectedError(
+          "agent_signature_missing",
+          `the auth entry for ${credentialAddress(entry)} is unsigned`,
+        );
+      }
+    }
+    return invoke!;
+  }
+
+  /**
+   * The treasury the contract pays from and its allowance to this contract. When
+   * the allowance lapses or runs out, every settle() fails: see ./expiry.ts.
+   */
+  async settlementHealth(sac: string): Promise<{ treasury: string | undefined; allowance: AllowanceState | undefined }> {
+    const tx = await this.readClient().get_treasury();
+    const treasury = tx.result ?? undefined;
+    if (!treasury) return { treasury: undefined, allowance: undefined };
+    const server = new rpc.Server(this.opts.rpcUrl, { allowHttp: this.opts.rpcUrl.startsWith("http://") });
+    return { treasury, allowance: await readAllowance(server, sac, treasury, this.opts.contractId) };
+  }
+
+  /** The destination the contract has bound to `serviceId`, if any. */
+  async getService(serviceId: string): Promise<string | undefined> {
+    try {
+      const tx = await this.readClient().get_service({ service_id: serviceId });
+      return tx.result ?? undefined;
+    } catch (e) {
+      rethrow(e);
+    }
+  }
+
+  /**
    * `resolve(decision_id, approve)`. **owner-only on chain** — it goes through
    * `require_owner`, not `require_caller`, so the operator key cannot stand in
    * for it however the gateway is configured.
@@ -283,6 +584,58 @@ export class AegisChain {
     } catch (e) {
       rethrow(e);
     }
+  }
+
+  /**
+   * `register_agent(policy)`, owner-only on chain. Phase 2 pilot enrollment
+   * (./enroll.ts) is the only caller; it decides the policy, never the client.
+   */
+  async registerAgent(policy: ChainPolicy): Promise<{ version: number; txHash: string | undefined }> {
+    const signer = this.ownerSigner;
+    const owner = this.ownerAddress;
+    if (!signer || !owner) {
+      throw new ChainUnavailableError(
+        "register_agent() is owner-only on chain and OWNER_SECRET is not configured",
+        "OWNER_SECRET missing",
+      );
+    }
+    return this.mutex.run(signer.address, async () => {
+      let txHash: string | undefined;
+      try {
+        const tx = await this.writeClient(signer).register_agent(
+          {
+            policy: {
+              agent: policy.agent,
+              owner,
+              allowed_asset: policy.allowedAsset,
+              allowed_services: policy.allowedServices,
+              approval_threshold: policy.approvalThreshold,
+              cumulative_window_cap: policy.cumulativeWindowCap,
+              per_intent_cap: policy.perIntentCap,
+              window_seconds: policy.windowSeconds,
+              status: policy.status,
+              version: policy.version,
+            },
+          },
+          this.methodOptions,
+        );
+        useAbiErrorNames(tx);
+        assertSimulationOk(tx);
+        const watcher = new (class extends contract.Watcher {
+          override onSubmitted(response?: { hash?: string }): void {
+            if (response?.hash) txHash = response.hash;
+          }
+          override onProgress(): void {}
+        })();
+        const sent = await tx.signAndSend({ watcher });
+        return { version: unwrap(sent.result), txHash };
+      } catch (e) {
+        if (e instanceof ContractCallError) throw e;
+        const failure = asContractFailure(e);
+        if (failure) throw new ContractCallError(failure);
+        throw new ChainUnavailableError(e instanceof Error ? e.message : String(e), raw(e));
+      }
+    });
   }
 
   async getPolicy(agentAddress: string): Promise<ChainPolicy> {
@@ -425,6 +778,13 @@ export class AegisChain {
       await tx.signAuthEntries({ address, signAuthEntry });
     }
   }
+}
+
+/** The address an auth entry's credentials name, or `null` for source-account credentials. */
+export function credentialAddress(entry: xdr.SorobanAuthorizationEntry): string | null {
+  const creds = entry.credentials();
+  if (creds.switch() !== xdr.SorobanCredentialsType.sorobanCredentialsAddress()) return null;
+  return Address.fromScAddress(creds.address().address()).toString();
 }
 
 function unwrap<T>(result: contract.Result<T>): T {

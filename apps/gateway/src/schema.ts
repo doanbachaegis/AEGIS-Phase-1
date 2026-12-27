@@ -53,6 +53,27 @@ export const IntentRequest = z.object({
 export type IntentRequest = z.infer<typeof IntentRequest>;
 
 /**
+ * POST /v1/intents/submit (Phase 2). The intent travels again so the gateway can
+ * re-hash it without remembering anything from /prepare; the auth entries are the
+ * full vector /prepare returned, with the agent's entry signed.
+ */
+export const SubmitRequest = z.object({
+  intent: z.unknown(),
+  auth_entries: z.array(z.string().min(1).max(16_384)).min(1).max(8),
+});
+
+export type SubmitRequest = z.infer<typeof SubmitRequest>;
+
+/** POST /v1/agents/enroll (Phase 2 pilot). Format checks live in ./enroll.ts. */
+export const EnrollRequest = z.object({
+  agent_id: bounded(48, 1),
+  address: bounded(56, 1),
+  signature: bounded(128, 1),
+});
+
+export type EnrollRequest = z.infer<typeof EnrollRequest>;
+
+/**
  * POST /v1/decisions/:id/resolve — the human approver path (SOW §4.1 D2, §6.3).
  *
  * `approve` is required and has no default. A missing field must not be read as
@@ -77,3 +98,11 @@ export const IntentHashParam = z.object({ intent_hash: Hash32Hex });
 export const ApprovalsQuery = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
 });
+
+/** POST /v1/admin/keys: issue a participant API key. */
+export const IssueKeyRequest = z.object({
+  label: z.string().trim().min(1).max(64),
+  max_agents: z.number().int().min(1).max(25).optional(),
+});
+
+export type IssueKeyRequest = z.infer<typeof IssueKeyRequest>;

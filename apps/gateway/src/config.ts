@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
+import { DEFAULT_PARTICIPANT_MAX_AGENTS } from "./participantKeys.js";
 import { MIN_WRITE_KEY_LENGTH } from "./writeAuth.js";
 import { Keypair } from "@aegis/bindings";
 import { parseCorsOrigins } from "./cors.js";
@@ -56,6 +57,14 @@ export interface GatewayConfig {
    * them — see ./writeAuth.ts. Reads never consult it.
    */
   writeKey: string | undefined;
+  /** Phase 2 pilot enrollment (./enroll.ts). Undefined path keeps enrollments in memory only. */
+  enrolledAgentsPath: string | undefined;
+  enrollServices: string[] | undefined;
+  enrollMax: number | undefined;
+  /** Per-participant API keys (./participantKeys.ts). Undefined path keeps them in memory only. */
+  participantKeysPath: string | undefined;
+  /** Default agent cap for a newly issued participant key. */
+  participantMaxAgents: number;
 }
 
 const req = (env: NodeJS.ProcessEnv, name: string): string => {
@@ -159,5 +168,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     txTimeoutSeconds: Number(env.TX_TIMEOUT_SECONDS ?? 45),
     corsOrigins: parseCorsOrigins(env.CORS_ORIGIN),
     writeKey: readWriteKey(env.AEGIS_WRITE_KEY),
+    enrolledAgentsPath:
+      env.ENROLLED_AGENTS_PATH === ""
+        ? undefined
+        : resolve(env.ENROLLED_AGENTS_PATH ?? resolve(import.meta.dirname, "../.data/enrolled-agents.json")),
+    enrollServices: env.ENROLL_SERVICES
+      ? env.ENROLL_SERVICES.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined,
+    enrollMax: env.ENROLL_MAX ? Number(env.ENROLL_MAX) : undefined,
+    participantKeysPath:
+      env.PARTICIPANT_KEYS_PATH === ""
+        ? undefined
+        : resolve(env.PARTICIPANT_KEYS_PATH ?? resolve(import.meta.dirname, "../.data/participant-keys.json")),
+    participantMaxAgents: env.PARTICIPANT_MAX_AGENTS ? Number(env.PARTICIPANT_MAX_AGENTS) : DEFAULT_PARTICIPANT_MAX_AGENTS,
   };
 }

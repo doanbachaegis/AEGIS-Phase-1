@@ -10,7 +10,7 @@
  */
 
 import { Buffer } from "buffer";
-import { Client, Errors, rpc } from "@aegis/bindings";
+import { Client, Errors, StrKey, rpc, scValToNative, xdr } from "@aegis/bindings";
 import type { Decision, Policy, WindowState } from "@aegis/bindings";
 import { AgentStatus, ReasonCode, Verdict } from "@aegis/bindings";
 import { env } from "./env.js";
@@ -109,6 +109,12 @@ export interface ChainDecision {
   ledgerSeq: number;
   resolved: boolean;
   settled: boolean;
+  /**
+   * The account `settle()` must pay, bound from `get_service` at `authorize()` time and
+   * frozen with the decision. Null for a decision that carries none, which the contract
+   * refuses to settle (DestinationMismatch).
+   */
+  destination: string | null;
 }
 
 function toChainDecision(d: Decision): ChainDecision {
@@ -127,6 +133,7 @@ function toChainDecision(d: Decision): ChainDecision {
     ledgerSeq: d.ledger_seq,
     resolved: d.resolved,
     settled: d.settled,
+    destination: d.destination ?? null,
   };
 }
 
@@ -276,6 +283,54 @@ export async function fetchMemoHash(decisionId: Hex32): Promise<Hex32 | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * What the `settled_event` of one settle transaction says about the memo commitment.
+ *
+ * `expired` is its own answer: Soroban RPC serves a transaction only for its retention
+ * window (days, not months), after which the event can no longer be read this way. That
+ * is a limit of the endpoint, not a statement about the settlement, and `memo_hash()`
+ * above still covers the commitment.
+ */
+export type SettledEventRead =
+  | { status: "found"; memoHash: Hex32 }
+  | { status: "absent" }
+  | { status: "expired" }
+  | { status: "unavailable"; message: string };
+
+/**
+ * Read the `settled_event` the contract published in transaction `txHash`. A Soroban
+ * invocation cannot carry a memo (DECISIONS.md #12), so this event is where the memo
+ * commitment of a Phase 2 settlement lives. Only events emitted by THIS contract count.
+ */
+export async function fetchSettledEvent(txHash: string): Promise<SettledEventRead> {
+  const server = new rpc.Server(env.rpcUrl, { allowHttp: env.rpcUrl.startsWith("http://") });
+  let res: rpc.Api.GetTransactionResponse;
+  try {
+    res = await server.getTransaction(txHash);
+  } catch (e) {
+    return { status: "unavailable", message: e instanceof Error ? e.message : String(e) };
+  }
+  if (res.status === rpc.Api.GetTransactionStatus.NOT_FOUND) return { status: "expired" };
+  if (res.status !== rpc.Api.GetTransactionStatus.SUCCESS) return { status: "absent" };
+  const groups =
+    (res as { events?: { contractEventsXdr?: xdr.ContractEvent[][] } }).events?.contractEventsXdr ??
+    [];
+  for (const ev of groups.flat()) {
+    const id = ev.contractId();
+    if (id === null || StrKey.encodeContract(Buffer.from(id as unknown as Uint8Array)) !== env.contractId) {
+      continue;
+    }
+    const body = ev.body().v0();
+    const topics = body.topics();
+    if (topics.length === 0 || topics[0]!.switch() !== xdr.ScValType.scvSymbol()) continue;
+    if (topics[0]!.sym().toString() !== "settled_event") continue;
+    const data = scValToNative(body.data()) as Record<string, unknown>;
+    const m = data["memo_hash"];
+    if (m instanceof Uint8Array && m.length === 32) return { status: "found", memoHash: toHex(m) };
+  }
+  return { status: "absent" };
 }
 
 /**

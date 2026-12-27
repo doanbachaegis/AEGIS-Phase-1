@@ -79,7 +79,7 @@ export interface AssetRow {
 export class Registry {
   private constructor(
     readonly registryVersion: number,
-    private readonly agents: ReadonlyMap<string, AgentRow>,
+    private readonly agents: Map<string, AgentRow>,
     private readonly assets: ReadonlyMap<string, AssetRow>,
     private readonly services: ReadonlyMap<string, ServiceRow>,
   ) {}
@@ -175,5 +175,25 @@ export class Registry {
 
   get agentList(): AgentRow[] {
     return [...this.agents.values()];
+  }
+
+  /**
+   * Phase 2 pilot enrollment: add an agent at runtime. Refuses to rebind an
+   * agent_id to a different address, because the mapping is part of what a
+   * reviewer needs to recompute intent hashes (SPEC.md 5) and must not move.
+   */
+  addAgent(row: AgentRow): "added" | "present" {
+    const existing = this.agents.get(row.agentId);
+    if (existing) {
+      if (existing.address !== row.address) {
+        throw new Error(`agent_id "${row.agentId}" is already bound to ${existing.address}`);
+      }
+      return "present";
+    }
+    for (const a of this.agents.values()) {
+      if (a.address === row.address) throw new Error(`address ${row.address} is already enrolled as "${a.agentId}"`);
+    }
+    this.agents.set(row.agentId, row);
+    return "added";
   }
 }

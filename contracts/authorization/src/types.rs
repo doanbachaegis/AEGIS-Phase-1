@@ -21,6 +21,11 @@ pub enum ReasonCode {
     PendingApproval = 6,
     /// owner rejected it via resolve()
     OwnerRejected = 7,
+    /// The service is whitelisted for this agent but the owner has bound no destination
+    /// account to it with `set_service`, so an approval would have nowhere it is allowed to
+    /// pay. Refused at authorize() rather than left to fail at settle().
+    /// Phase 2, appended at the END so no existing discriminant shifts.
+    DestinationNotBound = 8,
 }
 
 #[contracttype]
@@ -110,6 +115,11 @@ pub struct Decision {
     /// `PendingApproval` (SOW §5.2 scenario 5 stays visible in the evidence trail).
     pub original_reason_code: ReasonCode,
     pub ledger_seq: u32,
+    /// The account this decision may pay, copied from the service binding (`set_service`)
+    /// when the decision is made, and refreshed when `resolve()` re-judges it. `settle()`
+    /// pays this account and no other. `None` only when the service had no binding, which
+    /// always comes with a Rejected verdict.
+    pub destination: Option<Address>,
     /// whether it went through the human approver path `resolve()` (D4 surfaces escalation)
     pub resolved: bool,
     pub settled: bool,
@@ -125,6 +135,10 @@ pub enum DataKey {
     Decision(BytesN<32>),
     /// intent_hash -> decision_id. The basis of idempotency (scenario 7).
     IntentIndex(BytesN<32>),
+    /// service_id -> destination account. Owner-set, contract-wide (Phase 2).
+    Service(String),
+    /// The account `settle()` pays from, through the SAC allowance it granted this contract.
+    Treasury,
 }
 
 /// Emitted every time `authorize()` produces a new decision.
@@ -144,4 +158,29 @@ pub struct ResolvedEvent {
     #[topic]
     pub agent: Address,
     pub decision: Decision,
+}
+
+/// Emitted when `settle()` moves the money. Carries the memo commitment so the binding
+/// between payment and decision is readable from contract events as well as from the
+/// transaction memo.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettledEvent {
+    #[topic]
+    pub agent: Address,
+    #[topic]
+    pub decision_id: BytesN<32>,
+    pub destination: Address,
+    pub asset: Address,
+    pub amount: i128,
+    pub memo_hash: BytesN<32>,
+}
+
+/// Emitted when the owner binds or rebinds a service to a destination account.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServiceBoundEvent {
+    #[topic]
+    pub service_id: String,
+    pub destination: Address,
 }

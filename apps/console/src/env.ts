@@ -54,13 +54,13 @@ export interface ConsoleEnv {
   /** Horizon REST base URL, no trailing slash. Public infrastructure, never an AEGIS service. */
   readonly horizonUrl: string;
   /**
-   * The accounts a settlement payment must touch — the published executor, and the payee
-   * from `services.json`. The console walks their history looking for the contract's own
-   * `memo_hash()`, which is how the settlement transaction link is DERIVED rather than
-   * taken on trust from the AEGIS database (see ./horizon.ts).
+   * Extra accounts to search for the settlement transaction, on top of the decision's own
+   * bound destination (which is always searched, and read from the contract). The console
+   * walks their operations looking for the `settle()` call that names the decision, which
+   * is how the settlement transaction link is DERIVED rather than taken on trust from the
+   * AEGIS database (see ./horizon.ts).
    *
-   * Empty is a supported deployment: the settlement card then says the search was not
-   * configured instead of claiming a decision has no settlement.
+   * Empty is the normal Phase 2 deployment: the destination alone is enough.
    */
   readonly settlementAccounts: readonly string[];
   /**

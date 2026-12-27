@@ -75,18 +75,85 @@ export function keyMatches(presented: string, expected: string): boolean {
 
 export type WriteAuthOutcome = "allowed" | "not-a-write" | "writes-disabled" | "unauthorized";
 
+/**
+ * Who is calling. `admin` holds AEGIS_WRITE_KEY (the operator); `participant` holds a
+ * pilot key from ./participantKeys.ts and may do only what PARTICIPANT_WRITE_PATHS allow.
+ */
+export type Caller = { kind: "admin" } | { kind: "participant"; keyId: string };
+
+declare module "fastify" {
+  interface FastifyRequest {
+    /** Set by the write guard on every request it lets through with a key. */
+    aegisCaller?: Caller;
+  }
+}
+
+/** Operator routes. Guarded for EVERY method, reads included: they list participants. */
+export const ADMIN_PREFIX = "/v1/admin";
+
+/**
+ * The only writes a participant key may make. A list of paths on purpose, the opposite
+ * of the method-scoped admin rule: a write route added later is closed to participants
+ * until someone decides it should be open.
+ */
+export const PARTICIPANT_WRITE_PATHS: readonly string[] = [
+  "/v1/agents/enroll",
+  "/v1/intents",
+  "/v1/intents/prepare",
+  "/v1/intents/submit",
+];
+
+export interface ParticipantLookup {
+  match(presented: string): { key_id: string; revoked_at: string | null } | undefined;
+}
+
+export type AccessDecision =
+  | { outcome: "not-a-write" }
+  | { outcome: "allowed"; caller: Caller }
+  | { outcome: "writes-disabled" }
+  | { outcome: "unauthorized"; revoked?: boolean }
+  | { outcome: "forbidden"; caller: Caller };
+
+const pathOf = (url: string): string => url.split(/[?#]/, 1)[0] ?? url;
+
+export function isAdminPath(method: string, url: string): boolean {
+  return method.toUpperCase() !== "OPTIONS" && isApiPath(pathOf(url), [ADMIN_PREFIX]);
+}
+
 /** Pure decision, so the policy is testable without a server. */
+export function decideAccess(
+  method: string,
+  url: string,
+  authorization: string | undefined,
+  writeKey: string | undefined,
+  participants?: ParticipantLookup,
+): AccessDecision {
+  const admin = isAdminPath(method, url);
+  if (!admin && !isGuardedWrite(method, url)) return { outcome: "not-a-write" };
+  // Fail closed: without the operator key nobody can issue participant keys either,
+  // so a gateway with no AEGIS_WRITE_KEY accepts no writes at all.
+  if (writeKey === undefined || writeKey === "") return { outcome: "writes-disabled" };
+  const presented = bearerToken(authorization);
+  if (presented === null) return { outcome: "unauthorized" };
+  if (keyMatches(presented, writeKey)) return { outcome: "allowed", caller: { kind: "admin" } };
+
+  const row = participants?.match(presented);
+  if (!row) return { outcome: "unauthorized" };
+  if (row.revoked_at !== null) return { outcome: "unauthorized", revoked: true };
+  const caller: Caller = { kind: "participant", keyId: row.key_id };
+  if (admin || !PARTICIPANT_WRITE_PATHS.includes(pathOf(url))) return { outcome: "forbidden", caller };
+  return { outcome: "allowed", caller };
+}
+
+/** The Phase 1 single-key decision, kept for its callers and tests. */
 export function classify(
   method: string,
   url: string,
   authorization: string | undefined,
   writeKey: string | undefined,
 ): WriteAuthOutcome {
-  if (!isGuardedWrite(method, url)) return "not-a-write";
-  if (writeKey === undefined || writeKey === "") return "writes-disabled";
-  const presented = bearerToken(authorization);
-  if (presented === null) return "unauthorized";
-  return keyMatches(presented, writeKey) ? "allowed" : "unauthorized";
+  const d = decideAccess(method, url, authorization, writeKey);
+  return d.outcome === "forbidden" ? "unauthorized" : d.outcome;
 }
 
 /**
@@ -94,12 +161,20 @@ export function classify(
  * every request regardless of registration order, but keeping the call site next to
  * `registerConsole` keeps the two guards readable together.
  */
-export function registerWriteAuth(app: FastifyInstance, writeKey: string | undefined): void {
+export function registerWriteAuth(
+  app: FastifyInstance,
+  writeKey: string | undefined,
+  participants?: ParticipantLookup,
+): void {
   app.addHook("onRequest", async (req: FastifyRequest, reply: FastifyReply) => {
-    const outcome = classify(req.method, req.url, req.headers.authorization, writeKey);
-    if (outcome === "not-a-write" || outcome === "allowed") return;
+    const d = decideAccess(req.method, req.url, req.headers.authorization, writeKey, participants);
+    if (d.outcome === "not-a-write") return;
+    if (d.outcome === "allowed") {
+      req.aegisCaller = d.caller;
+      return;
+    }
 
-    if (outcome === "writes-disabled") {
+    if (d.outcome === "writes-disabled") {
       req.log.warn(
         { path: req.url, method: req.method },
         "write refused: AEGIS_WRITE_KEY is not set, so this gateway accepts no writes",
@@ -112,15 +187,31 @@ export function registerWriteAuth(app: FastifyInstance, writeKey: string | undef
       });
     }
 
-    req.log.warn({ path: req.url, method: req.method }, "write refused: bad or missing key");
+    if (d.outcome === "forbidden") {
+      req.log.warn(
+        { path: req.url, method: req.method, participant: d.caller.kind === "participant" ? d.caller.keyId : null },
+        "write refused: participant key used outside its scope",
+      );
+      return reply.code(403).send({
+        error: "forbidden_for_participant_key",
+        detail: `A participant key may only call ${PARTICIPANT_WRITE_PATHS.join(", ")}.`,
+      });
+    }
+
+    req.log.warn(
+      { path: req.url, method: req.method, revoked: d.revoked ?? false },
+      "write refused: bad, missing or revoked key",
+    );
     return reply
       .code(401)
       .header("www-authenticate", 'Bearer realm="aegis", charset="UTF-8"')
-      .send({
-        error: "unauthorized",
-        detail:
-          "Writes require `Authorization: Bearer <AEGIS_WRITE_KEY>`. " +
-          "Reads are public and need no key.",
-      });
+      .send(
+        d.revoked
+          ? { error: "key_revoked", detail: "This API key has been revoked. Ask the AEGIS team for a new one." }
+          : {
+              error: "unauthorized",
+              detail: "Writes require `Authorization: Bearer <your AEGIS API key>`. Reads are public and need no key.",
+            },
+      );
   });
 }

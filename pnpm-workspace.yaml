@@ -2,3 +2,7 @@ packages:
   - packages/*
   - apps/*
   - tools/*
+  # Phase 1 executor (classic payment + mark_settled). The Phase 2 contract has no
+  # mark_settled, so it no longer builds against the current bindings; apps/worker
+  # replaces it. Kept for reference beside the Phase 1 evidence. See DECISIONS.md #11.
+  - "!apps/executor"

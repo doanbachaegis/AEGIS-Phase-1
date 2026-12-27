@@ -44,4 +44,10 @@ pub enum Error {
     /// Revocation takes effect immediately (SOW §5.2 scenario 6).
     /// Appended at the END so no existing discriminant shifts (§5.1 ABI freeze).
     AgentRevoked = 12,
+    /// settle() was asked to pay an account other than the one the decision is bound to.
+    /// This is the on-chain refusal that makes a wrong destination impossible rather than
+    /// merely detectable (Phase 2, D1).
+    DestinationMismatch = 13,
+    /// settle() called before the owner configured a treasury with set_treasury().
+    TreasuryNotSet = 14,
 }

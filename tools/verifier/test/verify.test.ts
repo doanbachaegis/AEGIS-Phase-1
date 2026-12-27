@@ -23,7 +23,8 @@ import { verify } from "../src/verify.js";
 import * as f from "./fixtures.js";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
-const REGISTRY = join(REPO_ROOT, "services.json");
+// The Phase 1 receipts were issued under the Phase 1 registry, preserved verbatim.
+const REGISTRY = join(REPO_ROOT, "tools/verifier/test/fixtures/services.phase1.json");
 
 // The chain module is replaced wholesale: `connect` is the single seam through
 // which every Soroban RPC fact enters the verifier.

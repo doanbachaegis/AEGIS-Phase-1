@@ -329,3 +329,79 @@ it is not what Phase 1 was scoped or scored on.
   in one process, so the "a leaked operator key cannot impersonate another agent" property holds
   on chain but not in deployment; misuse is detectable, not impossible.* A reviewer scoring the
   trust model who finds this only by reading `DECISIONS.md` #10 has been under-served.
+
+---
+
+# Phase 2 (SOW 2)
+
+Entries #11 to #13 close the gaps Phase 1 left open in #6 and #10. Phase 2 deploys a new contract
+instance; the Phase 1 instance and every decision on it stay readable by contract ID, and the
+Phase 1 code stays on `main`.
+
+## #11 - The contract moves the money (closes #6)
+
+**Phase 1:** the executor paid with a classic payment and called `mark_settled` separately. The
+contract never saw the payment, so the executor key could pay anyone; the memo made that
+detectable, not impossible. The destination lived in `services.json`, published but not enforced.
+
+**Phase 2:**
+
+1. `set_service(service_id, destination)` (owner-only) binds each service to one account.
+   `authorize` copies the binding into the new `Decision.destination` field. A whitelisted service
+   with no binding is refused at `authorize` with the new reason code `DestinationNotBound` (8),
+   so an approval always has somewhere it is allowed to pay.
+2. `settle(decision_id, destination)` replaces `mark_settled`. In ONE invocation it checks the
+   decision (Approved, not settled, agent not revoked, `destination` equal to the bound account),
+   sets `settled`, and calls the asset's SAC `transfer_from(contract, treasury, destination,
+   amount)`. If the transfer traps, `settled` unwinds with it.
+3. The treasury (`set_treasury`, owner-only) grants the contract a SAC allowance with `approve`.
+   The allowance is the ceiling on what the contract can ever move, and the treasury key is not
+   needed at settlement time.
+4. `settle` is permissionless. The caller cannot choose the amount, the asset or the payee, and
+   cannot pay twice, so the account that submits it holds no spending power. The worker key only
+   pays fees.
+
+`destination` is an argument to `settle` even though the contract already knows it. It is the
+caller's statement of where the money goes, and a mismatch is refused with the new error
+`DestinationMismatch` (13). That is what makes "a wrong destination is refused on chain" a
+testable claim (SOW 2, D1) rather than a property nobody can exercise.
+
+`resolve(approve = true)` re-reads the binding, the same way it already re-judges against the
+current policy. A rebind between `authorize` and `settle` does not redirect an already-approved
+decision; a rebind before `resolve` is honoured, because the owner is approving today.
+
+**What is still trusted.** The owner key, which can rebind a service or change the treasury. The
+treasury key, which can always pay from its own account outside the contract. Neither is the
+worker's or the gateway's, which is the trust boundary #6 asked for.
+
+## #12 - The memo commitment moves into a contract event (SOW 2 divergence)
+
+SOW 2 D1 says the worker settles "with the Phase 1 MEMO_HASH". That cannot be done literally. From
+protocol 25 a transaction whose operation is `InvokeHostFunction` must carry `MEMO_NONE`; any
+other memo is rejected as `txSOROBAN_INVALID` (stellar-core `TransactionFrame::validateSorobanMemo`).
+Since `settle` is a contract invocation, its transaction cannot carry a memo at all.
+
+The commitment is kept, unchanged in value, and moved to a stronger place: `settle` publishes
+`SettledEvent { agent, decision_id, destination, asset, amount, memo_hash }`, where `memo_hash` is
+the same `sha256(intent_hash || policy_version_be || decision_id)` as Phase 1, computed by the
+contract itself. A Phase 1 memo was chosen by whoever signed the payment; the event is written by
+the code that moved the money, in the same invocation. The `memo_hash` view is unchanged, so the
+`echo ... | shasum -a 256` recomputation from the Phase 1 evidence still works.
+
+## #13 - Agents sign their own authorization (closes #10)
+
+`POST /v1/intents/prepare` takes the same body as `POST /v1/intents`, simulates `authorize` and
+returns the auth entries. The agent signs the entry addressed to it with its own key
+(`authorizeEntry` in any Stellar SDK) and sends the vector to `POST /v1/intents/submit` together
+with the intent.
+
+`/submit` is stateless on purpose. The gateway re-hashes the intent, then rebuilds the host
+function FROM the signed entry's root invocation, after checking that it is `authorize` on this
+contract, with this gateway as `caller` and the re-hashed `intent_hash`. Nothing it remembers can
+steer it into a different call than the one the agent signed. It re-simulates with the signed
+entries in place (the footprint must cover the agent's nonce), adds its own envelope signature as
+`caller`, and submits.
+
+`POST /v1/intents` stays for local runs and for replaying Phase 1, and works only for an agent whose
+key is in `AGENT_SECRETS`. A Phase 2 deployment leaves `AGENT_SECRETS` empty, so it answers 409
+`agent_signature_required` and points at `/prepare`. `/health` reports `agent_keys_held`.

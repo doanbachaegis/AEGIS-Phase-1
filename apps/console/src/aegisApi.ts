@@ -22,7 +22,8 @@ export interface IntentDisplay {
    * Hash of the settle transaction. NOT on the `Decision` — the contract records that a
    * decision was settled, never which Stellar transaction did it. So the link to the
    * transaction is display-only, and the reviewer confirms it by checking that the
-   * transaction's MEMO_HASH equals the `memo_hash()` value read from the contract.
+   * transaction calls `settle()` with this decision id and that its `settled_event`
+   * carries the `memo_hash()` value read from the contract.
    */
   settlementTxHash: string | null;
 }

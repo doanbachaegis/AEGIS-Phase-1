@@ -1,4 +1,4 @@
-# AEGIS gateway + executor + console — TESTNET ONLY.
+# AEGIS gateway + settlement worker + console — TESTNET ONLY.
 #
 # One image, three deliverables, ONE Railway service and one URL:
 #
@@ -12,17 +12,15 @@
 # for the path constraints that go with holding signing keys in a process that
 # also serves files.
 #
-# The executor (D3) is an operator-driven CLI that ships in the same image so a
-# settlement can be run against the same code, the same registry and the same
-# keys the gateway is using:
+# Phase 2: the settlement worker runs inside the gateway process when
+# WORKER_SECRET is set. It can also run on its own from the same image:
 #
-#   node apps/executor/dist/cli.js settle --decision <64-hex>
+#   node apps/worker/dist/cli.js            # forever
+#   node apps/worker/dist/cli.js --once     # one pass
 #
-# ⚠️ SCALING: this image must run at exactly one replica. The reason is in
-# railway.json's `numReplicas` and spelled out in DEPLOY.md — the executor holds
-# a single Stellar account and precomputes payment envelopes against its
-# sequence number, so a second replica is a duplicate-payment bug, not extra
-# capacity.
+# SCALING: one replica. A second one is no longer a double-payment bug (the
+# contract refuses a second settle()), but two workers sharing one fee account
+# race on its sequence number and waste fees.
 
 # ---------------------------------------------------------------- build stage
 
@@ -45,8 +43,11 @@ WORKDIR /app
 # the whole workspace, and a missing member makes it fail as out of date.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/console/package.json      apps/console/
-COPY apps/executor/package.json     apps/executor/
+COPY apps/worker/package.json       apps/worker/
 COPY apps/gateway/package.json      apps/gateway/
+COPY apps/paid-api/package.json     apps/paid-api/
+COPY packages/sdk/package.json      packages/sdk/
+COPY packages/provider/package.json packages/provider/
 COPY packages/bindings/package.json packages/bindings/
 COPY packages/canonical/package.json packages/canonical/
 COPY packages/receipt/package.json  packages/receipt/
@@ -99,8 +100,8 @@ ENV VITE_STELLAR_RPC_URL=$VITE_STELLAR_RPC_URL \
 # container that dies at boot on a missing `packages/canonical/dist`.
 #
 # The closure this selects, verified against `pnpm list`:
-#   @aegis/gateway, @aegis/executor, @aegis/console,
-#   @aegis/bindings, @aegis/canonical, @aegis/receipt
+#   @aegis/gateway, @aegis/worker, @aegis/console,
+#   @aegis/bindings, @aegis/canonical
 #
 # `packages/bindings` is committed and generated offline from the contract wasm,
 # so nothing in this build needs a Rust toolchain or the `stellar` CLI.
@@ -108,7 +109,7 @@ ENV VITE_STELLAR_RPC_URL=$VITE_STELLAR_RPC_URL \
 # Not `pnpm deploy`: pnpm 10 changed it to require `inject-workspace-packages`
 # or `--legacy`, and the workspace is small enough that copying it whole is the
 # cheaper correctness bet. Image size does not matter for this project.
-RUN pnpm --filter "@aegis/gateway..." --filter "@aegis/executor..." --filter "@aegis/console..." build
+RUN pnpm --filter "@aegis/gateway..." --filter "@aegis/console..." --filter "@aegis/paid-api..." build
 
 # -------------------------------------------------------------- runtime stage
 
@@ -147,15 +148,6 @@ WORKDIR /app
 # the directory — and the only directory — the gateway serves files from.
 COPY --from=build --chown=node:node /app /app
 
-# The executor's SQLite journal.
-#
-# ⚠️ This path is EPHEMERAL unless a volume is mounted here. The journal is the
-# executor's whole crash-recovery story — it is what turns "unknown" into
-# "proven absent" for a submitted-but-unconfirmed payment — so losing it across
-# a restart loses the ability to reconcile an in-flight settlement. DEPLOY.md
-# covers mounting a Railway volume at this path.
-RUN mkdir -p /app/apps/executor/.data && chown -R node:node /app/apps/executor/.data
-
 # Unprivileged. The image holds signing keys at runtime; nothing here needs root.
 USER node
 
@@ -164,4 +156,6 @@ USER node
 # outside the container.
 EXPOSE 8080
 
-CMD ["node", "apps/gateway/dist/server.js"]
+# AEGIS_APP picks the server: gateway (default) or paid-api, the SOW 2 D2 sample
+# paid API, run as a second Railway service from this same image.
+CMD ["sh", "-c", "exec node apps/${AEGIS_APP:-gateway}/dist/server.js"]

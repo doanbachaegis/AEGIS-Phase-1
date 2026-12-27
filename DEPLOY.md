@@ -170,7 +170,7 @@ read at startup and it is not read from the variables in §3.3.
 | `VITE_CONTRACT_ID` | ✅ | must match `CONTRACT_ID` above |
 | `VITE_USDC_SAC_ADDRESS` | | lets the console print "USDC (testnet)" beside the raw SAC address |
 | `VITE_HORIZON_URL` | | defaults to `https://horizon-testnet.stellar.org` |
-| `VITE_SETTLEMENT_ACCOUNTS` | | comma-separated `G...` accounts to search for the settlement transaction — the executor and the payee from `services.json`. Unset means the console shows no transaction link; it never reports a decision as unsettled on that basis |
+| `VITE_SETTLEMENT_ACCOUNTS` | | comma-separated `G...` accounts to search for the settlement transaction, on top of the decision's own bound destination, which is always searched. Optional in Phase 2 (the treasury is a sensible extra). A search that finds nothing never reports a decision as unsettled |
 | `VITE_STELLAR_EXPERT_NETWORK` | | defaults to `testnet` |
 | `VITE_SAMPLE_INTENTS` | | comma-separated intent references for the home page deep links |
 | `VITE_AEGIS_API_URL` | | **leave unset.** See §6 |
@@ -514,3 +514,56 @@ this topology:
 (DECISIONS.md #10) and trusts `EXECUTOR_SECRET` (DECISIONS.md #6). These are
 recorded limitations of a **testnet** deliverable, not oversights. Rotate any
 key that has been exposed, and never reuse one of these on mainnet.
+
+## 12. Phase 2 (SOW 2): gateway with worker, and the sample paid API
+
+Two new Railway services, both from this repo's `phase-2` branch and one image. The
+start command runs `apps/${AEGIS_APP:-gateway}/dist/server.js`.
+
+### Gateway service (a NEW service; leave the Phase 1 one as it is)
+
+The Phase 1 service stays on `main` and its contract: the Phase 1 evidence links
+point at it (section 8). The Phase 2 gateway is a second service with the Phase 1
+variables plus these changes:
+
+| Variable | Value |
+|---|---|
+| `CONTRACT_ID` | `CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO` |
+| `VITE_CONTRACT_ID` | the same; build-time, so it needs a rebuild (section 3.4) |
+| `WORKER_SECRET` | the settlement worker's fee key; starts the in-process worker |
+| `AGENT_SECRETS` | remove. Phase 2 holds no agent key (`agent_keys_held: false`) |
+| `ENROLLED_AGENTS_PATH` | `/data/enrolled-agents.json`, on a volume mounted at `/data` |
+| `RAILWAY_RUN_UID` | `0`, because Railway volumes are root-owned and the image runs as `node` |
+| `PARTICIPANT_KEYS_PATH` | `/data/participant-keys.json`, on the same volume. Digests only, never keys |
+| `PARTICIPANT_MAX_AGENTS` | optional; default agents per new participant key (3) |
+
+Pilot participants each get their own API key; `AEGIS_WRITE_KEY` stays with the
+operator and is never handed out. Issue, list and revoke from a machine with the
+operator key in `.env`:
+
+```sh
+pnpm exec tsx scripts/p2-participant-keys.ts --issue "Name, Company" [--max-agents 3]
+pnpm exec tsx scripts/p2-participant-keys.ts --list
+pnpm exec tsx scripts/p2-participant-keys.ts --revoke <key_id>
+```
+
+`--issue` writes the key to `.data/participant-keys/<key_id>.txt` (mode 600,
+gitignored) and does not print it. Send it privately, then delete the file. A lost
+key cannot be recovered: revoke it and issue another. Revoking a key blocks it at
+the gateway; the agents it enrolled keep their on-chain policy, so revoke those on
+chain too (`revoke_agent`) when the point is to stop spending, not only access.
+
+Without the volume, pilot enrollments and participant keys are lost on redeploy. A pilot agent can
+re-enroll with the same id and key and gets its binding back (the on-chain
+policy is re-adopted), but its enrollment time and decision count restart.
+
+### Paid API service (new)
+
+| Variable | Value |
+|---|---|
+| `AEGIS_APP` | `paid-api` |
+| `CONTRACT_ID` | as above |
+| `PAID_API_PAY_TO` | `GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF` |
+
+It holds no secret. At boot it checks that the contract binds its services to
+`PAID_API_PAY_TO` and refuses to start otherwise. Health check: `/health`.

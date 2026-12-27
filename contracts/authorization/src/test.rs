@@ -9,6 +9,7 @@ use soroban_sdk::{
         storage::{Instance as _, Persistent as _},
         Address as _, Ledger as _, MockAuth, MockAuthInvoke,
     },
+    token::{StellarAssetClient, TokenClient},
     vec, Address, BytesN, Env, IntoVal, String, Val, Vec as SVec,
 };
 
@@ -27,7 +28,13 @@ struct Fixture {
     agent: Address,
     usdc: Address,
     other_asset: Address,
+    /// The account `set_service("svc-api", ..)` binds; the only payee settle() accepts.
+    merchant: Address,
+    treasury: Address,
 }
+
+/// Starting treasury balance, and the SAC allowance it grants the contract.
+const TREASURY_FUNDS: i128 = 10_000 * UNIT;
 
 fn setup() -> Fixture {
     let env = Env::default();
@@ -39,11 +46,21 @@ fn setup() -> Fixture {
     let owner = Address::generate(&env);
     let operator = Address::generate(&env);
     let agent = Address::generate(&env);
-    let usdc = Address::generate(&env);
     let other_asset = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let treasury = Address::generate(&env);
+
+    // A real Stellar Asset Contract, so settle() moves real balances in the test host.
+    let issuer = Address::generate(&env);
+    let usdc = env.register_stellar_asset_contract_v2(issuer).address();
+    StellarAssetClient::new(&env, &usdc).mint(&treasury, &TREASURY_FUNDS);
+    let expiry = env.ledger().sequence() + 3_000_000;
+    TokenClient::new(&env, &usdc).approve(&treasury, &id, &TREASURY_FUNDS, &expiry);
 
     client.init(&owner);
     client.set_operator(&operator);
+    client.set_service(&String::from_str(&env, "svc-api"), &merchant);
+    client.set_treasury(&treasury);
     client.register_agent(&Policy {
         version: 1,
         owner: owner.clone(),
@@ -65,7 +82,13 @@ fn setup() -> Fixture {
         agent,
         usdc,
         other_asset,
+        merchant,
+        treasury,
     }
+}
+
+fn balance(f: &Fixture, who: &Address) -> i128 {
+    TokenClient::new(&f.env, &f.usdc).balance(who)
 }
 
 fn hash(env: &Env, seed: u8) -> BytesN<32> {
@@ -419,12 +442,13 @@ fn double_settle_fails() {
         &f.usdc,
         &(10 * UNIT),
     );
-    f.client.mark_settled(&f.owner, &d.decision_id);
+    f.client.settle(&d.decision_id, &f.merchant);
     assert_eq!(
-        f.client.try_mark_settled(&f.owner, &d.decision_id),
+        f.client.try_settle(&d.decision_id, &f.merchant),
         Err(Ok(Error::AlreadySettled)),
         "settlement is the single-use step"
     );
+    assert_eq!(balance(&f, &f.merchant), 10 * UNIT, "paid exactly once");
 }
 
 #[test]
@@ -439,7 +463,7 @@ fn cannot_settle_decision_that_is_not_approved() {
         &(CAP + 1),
     );
     assert_eq!(
-        f.client.try_mark_settled(&f.owner, &d.decision_id),
+        f.client.try_settle(&d.decision_id, &f.merchant),
         Err(Ok(Error::NotApproved))
     );
 }
@@ -860,7 +884,7 @@ fn settlement_is_refused_after_the_agent_is_revoked() {
     f.client.revoke_agent(&f.agent);
 
     assert_eq!(
-        f.client.try_mark_settled(&f.owner, &d.decision_id),
+        f.client.try_settle(&d.decision_id, &f.merchant),
         Err(Ok(Error::AgentRevoked)),
         "SOW §5.2 scenario 6 promises revocation is immediate — an approval granted \
          before it must not still pay out"
@@ -1005,40 +1029,6 @@ fn non_owner_cannot_resolve() {
 }
 
 #[test]
-fn stranger_cannot_mark_settled() {
-    let f = setup();
-    let d = f.client.authorize(
-        &f.owner,
-        &hash(&f.env, 162),
-        &f.agent,
-        &svc(&f.env, "svc-api"),
-        &f.usdc,
-        &(10 * UNIT),
-    );
-    let stranger = Address::generate(&f.env);
-    let contract = f.client.address.clone();
-    let args: SVec<Val> = (stranger.clone(), d.decision_id.clone()).into_val(&f.env);
-
-    // The stranger signs for ITSELF, so `caller.require_auth()` is satisfied — the refusal
-    // has to come from the membership check, which returns `NotAuthorizedCaller`.
-    f.env.set_auths(&[]);
-    f.env.mock_auths(&[MockAuth {
-        address: &stranger,
-        invoke: &MockAuthInvoke {
-            contract: &contract,
-            fn_name: "mark_settled",
-            args,
-            sub_invokes: &[],
-        },
-    }]);
-
-    assert_eq!(
-        f.client.try_mark_settled(&stranger, &d.decision_id),
-        Err(Ok(Error::NotAuthorizedCaller))
-    );
-}
-
-#[test]
 fn replay_of_a_settled_intent_hash_returns_the_original_decision() {
     let f = setup();
     let h = hash(&f.env, 163);
@@ -1051,7 +1041,7 @@ fn replay_of_a_settled_intent_hash_returns_the_original_decision() {
         &f.usdc,
         &amount,
     );
-    f.client.mark_settled(&f.owner, &first.decision_id);
+    f.client.settle(&first.decision_id, &f.merchant);
 
     // §5.2 scenario 7 verbatim: "Original decision returned, no second payment."
     let again = f.client.authorize(
@@ -1074,13 +1064,13 @@ fn replay_of_a_settled_intent_hash_returns_the_original_decision() {
         "replaying a SETTLED intent must not recharge the window either"
     );
     assert_eq!(
-        f.client.try_mark_settled(&f.owner, &again.decision_id),
+        f.client.try_settle(&again.decision_id, &f.merchant),
         Err(Ok(Error::AlreadySettled)),
         "settlement stays the single-use step"
     );
 }
 
-// ---------- C-1: who may call `authorize` / `mark_settled` ----------
+// ---------- C-1: who may call `authorize` ----------
 //
 // The rule is **owner OR operator**, made expressible by the `caller: Address` parameter.
 // `require_auth` traps instead of returning a bool, so the contract still has to name one
@@ -1101,6 +1091,7 @@ fn owner_can_authorize_when_no_operator_is_configured() {
     let usdc = Address::generate(&env);
 
     client.init(&owner);
+    client.set_service(&svc(&env, "svc-api"), &Address::generate(&env));
     // Deliberately NO set_operator here — this is the case setup() never exercises,
     // which is why the operator lockout went unnoticed.
     client.register_agent(&Policy {
@@ -1213,68 +1204,6 @@ fn owner_can_authorize_while_a_distinct_operator_is_configured() {
 }
 
 #[test]
-fn owner_can_mark_settled_while_a_distinct_operator_is_configured() {
-    let f = setup();
-    let d = f.client.authorize(
-        &f.owner,
-        &hash(&f.env, 173),
-        &f.agent,
-        &svc(&f.env, "svc-api"),
-        &f.usdc,
-        &(10 * UNIT),
-    );
-
-    let contract = f.client.address.clone();
-    let args: SVec<Val> = (f.owner.clone(), d.decision_id.clone()).into_val(&f.env);
-    f.env.set_auths(&[]);
-    f.env.mock_auths(&[MockAuth {
-        address: &f.owner,
-        invoke: &MockAuthInvoke {
-            contract: &contract,
-            fn_name: "mark_settled",
-            args,
-            sub_invokes: &[],
-        },
-    }]);
-
-    assert!(
-        f.client.mark_settled(&f.owner, &d.decision_id).settled,
-        "the owner must reach mark_settled even with an operator configured"
-    );
-}
-
-#[test]
-fn operator_can_mark_settled() {
-    let f = setup();
-    let d = f.client.authorize(
-        &f.owner,
-        &hash(&f.env, 174),
-        &f.agent,
-        &svc(&f.env, "svc-api"),
-        &f.usdc,
-        &(10 * UNIT),
-    );
-
-    let contract = f.client.address.clone();
-    let args: SVec<Val> = (f.operator.clone(), d.decision_id.clone()).into_val(&f.env);
-    f.env.set_auths(&[]);
-    f.env.mock_auths(&[MockAuth {
-        address: &f.operator,
-        invoke: &MockAuthInvoke {
-            contract: &contract,
-            fn_name: "mark_settled",
-            args,
-            sub_invokes: &[],
-        },
-    }]);
-
-    assert!(
-        f.client.mark_settled(&f.operator, &d.decision_id).settled,
-        "the disjunction must keep working in the operator direction too"
-    );
-}
-
-#[test]
 #[should_panic(expected = "Unauthorized")]
 fn a_third_party_cannot_authorize_by_naming_the_owner_as_caller() {
     // `caller` is a claim, not a credential: naming the owner does nothing unless you can
@@ -1325,36 +1254,6 @@ fn a_third_party_cannot_authorize_by_naming_the_owner_as_caller() {
 }
 
 #[test]
-#[should_panic(expected = "Unauthorized")]
-fn a_third_party_cannot_mark_settled_by_naming_the_owner_as_caller() {
-    let f = setup();
-    let d = f.client.authorize(
-        &f.owner,
-        &hash(&f.env, 176),
-        &f.agent,
-        &svc(&f.env, "svc-api"),
-        &f.usdc,
-        &(10 * UNIT),
-    );
-    let stranger = Address::generate(&f.env);
-    let contract = f.client.address.clone();
-    let args: SVec<Val> = (f.owner.clone(), d.decision_id.clone()).into_val(&f.env);
-
-    f.env.set_auths(&[]);
-    f.env.mock_auths(&[MockAuth {
-        address: &stranger,
-        invoke: &MockAuthInvoke {
-            contract: &contract,
-            fn_name: "mark_settled",
-            args,
-            sub_invokes: &[],
-        },
-    }]);
-
-    f.client.mark_settled(&f.owner, &d.decision_id);
-}
-
-#[test]
 fn a_caller_who_signs_but_is_neither_owner_nor_operator_is_refused() {
     // The other half of the check: a real signature from an irrelevant account. Auth
     // succeeds, membership does not — so this is the `NotAuthorizedCaller` path rather
@@ -1372,23 +1271,6 @@ fn a_caller_who_signs_but_is_neither_owner_nor_operator_is_refused() {
             &(10 * UNIT)
         ),
         Err(Ok(Error::NotAuthorizedCaller))
-    );
-
-    let d = f.client.authorize(
-        &f.owner,
-        &hash(&f.env, 178),
-        &f.agent,
-        &svc(&f.env, "svc-api"),
-        &f.usdc,
-        &(10 * UNIT),
-    );
-    assert_eq!(
-        f.client.try_mark_settled(&stranger, &d.decision_id),
-        Err(Ok(Error::NotAuthorizedCaller))
-    );
-    assert!(
-        !f.client.get_decision(&d.decision_id).settled,
-        "a refused caller must leave the decision untouched"
     );
 }
 
@@ -1668,4 +1550,235 @@ fn resolved_policy_version_is_recorded_on_an_owner_rejection() {
     assert!(r.resolved);
     assert_eq!(r.reason_code, ReasonCode::OwnerRejected);
     assert_eq!(r.resolved_policy_version, Some(1));
+}
+
+// ---------- Phase 2, D1: destination binding and contract-executed settlement ----------
+
+fn approved(f: &Fixture, seed: u8, amount: i128) -> Decision {
+    let d = f.client.authorize(
+        &f.owner,
+        &hash(&f.env, seed),
+        &f.agent,
+        &svc(&f.env, "svc-api"),
+        &f.usdc,
+        &amount,
+    );
+    assert_eq!(d.verdict, Verdict::Approved);
+    d
+}
+
+#[test]
+fn decision_records_the_bound_destination() {
+    let f = setup();
+    let d = approved(&f, 200, 10 * UNIT);
+    assert_eq!(d.destination, Some(f.merchant.clone()));
+    assert_eq!(
+        f.client.get_service(&svc(&f.env, "svc-api")),
+        Some(f.merchant.clone())
+    );
+}
+
+#[test]
+fn settle_pays_the_bound_destination_from_the_treasury() {
+    let f = setup();
+    let amount = 12 * UNIT + 3;
+    let d = approved(&f, 201, amount);
+
+    let settled = f.client.settle(&d.decision_id, &f.merchant);
+
+    assert!(settled.settled);
+    assert!(f.client.get_decision(&d.decision_id).settled);
+    assert_eq!(balance(&f, &f.merchant), amount);
+    assert_eq!(balance(&f, &f.treasury), TREASURY_FUNDS - amount);
+    assert_eq!(
+        TokenClient::new(&f.env, &f.usdc).allowance(&f.treasury, &f.client.address),
+        TREASURY_FUNDS - amount,
+        "the payment is drawn from the allowance, which is the ceiling on what the contract can move"
+    );
+}
+
+#[test]
+fn settle_refuses_a_wrong_destination_and_moves_nothing() {
+    let f = setup();
+    let d = approved(&f, 202, 10 * UNIT);
+    let attacker = Address::generate(&f.env);
+
+    assert_eq!(
+        f.client.try_settle(&d.decision_id, &attacker),
+        Err(Ok(Error::DestinationMismatch))
+    );
+    assert!(!f.client.get_decision(&d.decision_id).settled);
+    assert_eq!(balance(&f, &attacker), 0);
+    assert_eq!(balance(&f, &f.treasury), TREASURY_FUNDS);
+
+    // The refusal does not burn the decision: the right payee can still be paid.
+    f.client.settle(&d.decision_id, &f.merchant);
+    assert_eq!(balance(&f, &f.merchant), 10 * UNIT);
+}
+
+#[test]
+fn settle_needs_no_signature_from_anyone() {
+    // Permissionless on purpose: whoever submits it gets exactly the approved payment.
+    let f = setup();
+    let d = approved(&f, 203, 10 * UNIT);
+    f.env.set_auths(&[]);
+    f.client.settle(&d.decision_id, &f.merchant);
+    assert_eq!(balance(&f, &f.merchant), 10 * UNIT);
+}
+
+#[test]
+fn whitelisted_service_without_a_binding_is_rejected_at_authorize() {
+    let f = setup();
+    f.client.set_policy(&Policy {
+        version: 0,
+        owner: f.owner.clone(),
+        agent: f.agent.clone(),
+        allowed_services: vec![&f.env, svc(&f.env, "svc-api"), svc(&f.env, "svc-unbound")],
+        allowed_asset: f.usdc.clone(),
+        per_intent_cap: CAP,
+        cumulative_window_cap: WINDOW_CAP,
+        window_seconds: WINDOW_SECS,
+        approval_threshold: THRESHOLD,
+        status: AgentStatus::Active,
+    });
+    let d = f.client.authorize(
+        &f.owner,
+        &hash(&f.env, 204),
+        &f.agent,
+        &svc(&f.env, "svc-unbound"),
+        &f.usdc,
+        &(10 * UNIT),
+    );
+    assert_eq!(d.verdict, Verdict::Rejected);
+    assert_eq!(d.reason_code, ReasonCode::DestinationNotBound);
+    assert_eq!(d.destination, None);
+    assert_eq!(f.client.get_window(&f.agent).spent, 0);
+}
+
+#[test]
+fn rebinding_a_service_does_not_redirect_an_existing_approval() {
+    let f = setup();
+    let d = approved(&f, 205, 10 * UNIT);
+    let new_merchant = Address::generate(&f.env);
+    f.client.set_service(&svc(&f.env, "svc-api"), &new_merchant);
+
+    assert_eq!(
+        f.client.try_settle(&d.decision_id, &new_merchant),
+        Err(Ok(Error::DestinationMismatch)),
+        "the decision was approved for the old account and pays only that one"
+    );
+    f.client.settle(&d.decision_id, &f.merchant);
+
+    let later = approved(&f, 206, 10 * UNIT);
+    assert_eq!(later.destination, Some(new_merchant));
+}
+
+#[test]
+fn resolve_rebinds_to_the_current_destination() {
+    let f = setup();
+    let d = f.client.authorize(
+        &f.owner,
+        &hash(&f.env, 207),
+        &f.agent,
+        &svc(&f.env, "svc-api"),
+        &f.usdc,
+        &(THRESHOLD + 1),
+    );
+    assert_eq!(d.verdict, Verdict::RequiresApproval);
+    let new_merchant = Address::generate(&f.env);
+    f.client.set_service(&svc(&f.env, "svc-api"), &new_merchant);
+
+    let r = f.client.resolve(&d.decision_id, &true);
+    assert_eq!(r.verdict, Verdict::Approved);
+    assert_eq!(r.destination, Some(new_merchant.clone()));
+    f.client.settle(&d.decision_id, &new_merchant);
+    assert_eq!(balance(&f, &new_merchant), THRESHOLD + 1);
+}
+
+#[test]
+fn settle_without_a_treasury_is_refused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let id = env.register(AuthorizationContract, ());
+    let client = AuthorizationContractClient::new(&env, &id);
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let usdc = env
+        .register_stellar_asset_contract_v2(Address::generate(&env))
+        .address();
+    client.init(&owner);
+    client.set_service(&svc(&env, "svc-api"), &merchant);
+    client.register_agent(&Policy {
+        version: 1,
+        owner: owner.clone(),
+        agent: agent.clone(),
+        allowed_services: vec![&env, svc(&env, "svc-api")],
+        allowed_asset: usdc.clone(),
+        per_intent_cap: CAP,
+        cumulative_window_cap: WINDOW_CAP,
+        window_seconds: WINDOW_SECS,
+        approval_threshold: THRESHOLD,
+        status: AgentStatus::Active,
+    });
+    let d = client.authorize(
+        &owner,
+        &hash(&env, 208),
+        &agent,
+        &svc(&env, "svc-api"),
+        &usdc,
+        &UNIT,
+    );
+    assert_eq!(
+        client.try_settle(&d.decision_id, &merchant),
+        Err(Ok(Error::TreasuryNotSet))
+    );
+}
+
+#[test]
+fn a_failed_transfer_rolls_back_the_settled_flag() {
+    let f = setup();
+    // Shrink the allowance below the approved amount: the SAC transfer must trap and the
+    // whole invocation, including `settled = true`, must unwind with it.
+    let expiry = f.env.ledger().sequence() + 1_000;
+    TokenClient::new(&f.env, &f.usdc).approve(&f.treasury, &f.client.address, &UNIT, &expiry);
+    let d = approved(&f, 209, 10 * UNIT);
+
+    assert!(f.client.try_settle(&d.decision_id, &f.merchant).is_err());
+    assert!(!f.client.get_decision(&d.decision_id).settled);
+    assert_eq!(balance(&f, &f.merchant), 0);
+}
+
+#[test]
+#[should_panic(expected = "Unauthorized")]
+fn non_owner_cannot_bind_a_service() {
+    let f = setup();
+    f.env.set_auths(&[]);
+    f.client
+        .set_service(&svc(&f.env, "svc-api"), &Address::generate(&f.env));
+}
+
+#[test]
+#[should_panic(expected = "Unauthorized")]
+fn non_owner_cannot_set_the_treasury() {
+    let f = setup();
+    f.env.set_auths(&[]);
+    f.client.set_treasury(&Address::generate(&f.env));
+}
+
+#[test]
+fn settled_event_carries_the_memo_commitment() {
+    use soroban_sdk::testutils::Events as _;
+    use soroban_sdk::xdr::{Limits, WriteXdr};
+    let f = setup();
+    let d = approved(&f, 210, 10 * UNIT);
+    let memo = f.client.memo_hash(&d.decision_id).to_array();
+    f.client.settle(&d.decision_id, &f.merchant);
+    let ours = f.env.events().all().filter_by_contract(&f.client.address);
+    let last = ours.events().last().expect("settle publishes an event");
+    let bytes = last.to_xdr(Limits::none()).unwrap();
+    assert!(
+        bytes.windows(32).any(|w| w == memo),
+        "the SettledEvent must carry memo_hash, since a Soroban transaction cannot carry a memo"
+    );
 }

@@ -1,0 +1,51 @@
+
+AEGIS settlement verifier — public data only (Horizon + Soroban RPC)
+
+  transaction   7b09d772f1bc3e3fa0dcd0e4108a0c6b122fef9e249cded7b491204124845d7c
+  receipt       (none: Phase 2 settlements are verified from the ledger alone)
+  contract      CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO
+  Soroban RPC   https://soroban-testnet.stellar.org
+  Horizon       https://horizon-testnet.stellar.org
+  registry      /Users/tothanhthuong/manual-work/stellars/aegis/services.json
+  network       Test SDF Network ; September 2015
+
+  PASS  horizon      the transaction exists and succeeded
+                     7b09d772f1bc3e3fa0dcd0e4108a0c6b122fef9e249cded7b491204124845d7c
+  PASS  registry     the contract is the one services.json publishes
+                     CCA3Q6DBN6XSSNVHJ4J6WDOMKQL2JR3DGR4WKBI4PMZL3DZBCDZOELNO
+  PASS  horizon      the transaction is exactly one contract invocation
+                     one invoke_host_function operation
+  PASS  horizon      it calls settle() on the AEGIS contract
+                     settle(1cb51c147a3ccb71f8d99359bed2d5836608317ae57d19ce95b3fd2dbd3ab00a, GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF)
+  PASS  soroban-rpc  the decision is readable from the contract ID alone
+                     1cb51c147a3ccb71f8d99359bed2d5836608317ae57d19ce95b3fd2dbd3ab00a
+  PASS  soroban-rpc  the decision is Approved and settled
+                     verdict Approved, settled true
+  PASS  soroban-rpc  settle() named the destination the decision is bound to
+                     GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF
+  PASS  horizon      exactly one asset transfer moved
+                     0.0500000 USDC
+  PASS  horizon      the money reached the decision's bound destination
+                     GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF
+  PASS  horizon      the amount is the decision's amount, to the stroop
+                     500000 stroops
+  PASS  derived      the asset is the decision's asset (CODE:ISSUER derives its SAC)
+                     USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5 -> CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA
+  PASS  soroban-rpc  the money came from the treasury the contract names
+                     GBZZPQQHAAABQEHRYIF7GQ4ZL2ULZVRHJNZDOR5SS3XP23DIPX5JWNY3
+  PASS  registry     services.json publishes the same treasury
+                     GBZZPQQHAAABQEHRYIF7GQ4ZL2ULZVRHJNZDOR5SS3XP23DIPX5JWNY3
+  PASS  soroban-rpc  get_service("aegis-data-api") still names the destination
+                     GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF
+  PASS  registry     the published services.json agrees with the chain
+                     /Users/tothanhthuong/manual-work/stellars/aegis/services.json: GBOPBEPXCSWMB6JLBN7XEDTPROJH2JWK3ZN2YLAXBU3WCQI4BU2XOXAF
+  PASS  derived      memo_hash == sha256(intent_hash || policy_version || decision_id)
+                     6919a1d08ae66cd2e3b310bb2d78023f4f58f795e4aaba2f39689feb2c0df667 (local) == contract memo_hash()
+  PASS  soroban-rpc  the settle event carries the same memo_hash
+                     6919a1d08ae66cd2e3b310bb2d78023f4f58f795e4aaba2f39689feb2c0df667
+
+  ────────────────────────────────────────────────────────────────────────
+  VERDICT: VERIFIED  —  17 passed, 0 failed, 0 unavailable  (exit 0)
+
+  Every property was checked against public data and holds. This payment is the
+  one the contract authorized.

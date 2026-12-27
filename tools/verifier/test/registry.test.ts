@@ -78,13 +78,20 @@ describe("parseRegistry", () => {
 
 describe("the repository's own services.json", () => {
   const path = resolve(REPO_ROOT, "services.json");
+  const phase1 = resolve(REPO_ROOT, "tools/verifier/test/fixtures/services.phase1.json");
 
-  it.runIf(existsSync(path))("parses, and publishes the accounts the verifier needs", () => {
+  it.runIf(existsSync(path))("parses, and publishes the Phase 2 accounts the verifier needs", () => {
     const registry = parseRegistry(JSON.parse(readFileSync(path, "utf8")), path);
+    expect(registry.treasury).toMatch(/^G[A-Z2-7]{55}$/);
+    expect(registry.contractId).toMatch(/^C[A-Z2-7]{55}$/);
+    expect(registry.contractId).not.toBe(f.CONTRACT_ID);
+    expect(registry.services.get("openai-api")).toMatch(/^G[A-Z2-7]{55}$/);
+  });
+
+  it("keeps the Phase 1 registry the Phase 1 receipts were issued under", () => {
+    const registry = parseRegistry(JSON.parse(readFileSync(phase1, "utf8")), phase1);
     expect(registry.executor).toBeDefined();
     expect(registry.contractId).toBe(f.CONTRACT_ID);
-    // The service_id the live decision carries must resolve to a destination,
-    // otherwise `payment.destination` could never be checked for it.
     expect(registry.services.get("openai-api")).toMatch(/^G[A-Z2-7]{55}$/);
   });
 });
