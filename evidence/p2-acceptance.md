@@ -21,7 +21,7 @@ Everything runs on Stellar testnet. No real funds move.
 | Deliverable | Status | Comment |
 |---|---|---|
 | D1: Agent Keys, Destination Binding and Worker | Present | Every D1 target met: 20/20, 10/10, 10/10, 10/10. One change from the SOW wording on the memo, explained in D1.4 |
-| D2: x402 Payment Gate | Partial | 15/15 paid and served, 5/5 refused with no payment. Gap: the console does not show Phase 2 settlements yet (D2.4); the trace runs through the verifier instead |
+| D2: x402 Payment Gate | Present | 15/15 paid and served, 5/5 refused with no payment. Each payment is traced to its decision in the Phase 2 console, 15/15 (D2.4) |
 
 ---
 
@@ -125,20 +125,26 @@ request to data on a paid call was 15.0 s.
   `scripts/p2-d2-report.py`.
 - `evidence/p2-d2/verify/`: the 15 `aegis-verify-settlement` outputs, one per paid call, each
   ending in `VERDICT: VERIFIED`.
+- `evidence/p2-d2/console/`: each of the 20 calls opened on the live console, with
+  screenshots (D2.4).
 - Live check: `curl -i https://aegis-paid-api-production.up.railway.app/v1/quote/XLM`
   answers `402` with a `payment-required` header. `docs/QUICKSTART.md` takes a new
   developer from no key to a paid call on it.
 - The payment gate is a package API providers can use: `@aegis/provider`, guide in
   `docs/PROVIDER_QUICKSTART.md`. The sample API runs on it.
 
-### D2.4 Known gaps, stated plainly
+### D2.4 Tracing in the console, and one known gap
 
-- **Tracing in the console.** The SOW lists "each payment's memo traced to its decision in
-  the Phase 1 console". Today this trace runs through the verifier (D2.3), which reads the
-  `memo_hash` from the contract's `settled` event and matches it to the decision. The
-  console still looks for the memo on the payment transaction, as in Phase 1. A Phase 2
-  settlement has no transaction memo (D1.4), so the console does not show it yet. This is
-  why D2 is marked Partial.
+- **Tracing in the console: 15 of 15.** The SOW lists "each payment's memo traced to its
+  decision in the Phase 1 console". The Phase 1 console stays on the Phase 1 contract, so
+  the trace is in the same console deployed for Phase 2. A Phase 2 settlement has no
+  transaction memo (D1.4), so the console finds the `settle()` call for the decision on the
+  public ledger and compares the `memo_hash` in the contract's `settled` event with the
+  contract's own `memo_hash()`. They match for all 15 paid calls, and the 5 refused calls
+  show no settlement. This view was added after the run and checked on 2026-12-27.
+  Results and a screenshot per call: `evidence/p2-d2/console/results.md`. Soroban RPC keeps
+  events for a limited time; after that the console still links the transaction, and the
+  screenshots keep the record of the event check.
 - **One header in the run.** During the run, the API's `payment-response` header carried
   an empty settlement transaction hash for all 15 paid calls. Payment and verification were
   not affected: the API serves only after reading the decision as settled from the contract.
